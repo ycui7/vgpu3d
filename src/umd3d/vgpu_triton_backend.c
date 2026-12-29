@@ -1787,11 +1787,15 @@ vgpuBltSource(PTRITON_DEVICE pD, PTRITON_RESOURCE src, BOOL *pAsync)
 
    LARGE_INTEGER bt[5];
    QueryPerformanceCounter(&bt[0]);
-   /* Pipelining: after a run of presents less than 50 ms apart, ship the
+   /* Pipelining: after a run of 8 consecutive presents less than 50 ms
+    * apart (sustained animation, not a startup/recovery burst), ship the
     * previous frame, whose copy was flushed a present ago and has finished,
     * instead of waiting for this one; the frame is shown one present late.
     * Isolated presents (UI updates) keep waiting, so only the last frame of
-    * an animation can be one frame behind until the window presents again. */
+    * an animation can be one frame behind until the window presents again.
+    * Requiring a sustained run keeps short bursts (window/taskbar relayout,
+    * D2D glyph-atlas rebuild after a display-mode transition) from leaving
+    * their final frame one present behind. */
    static LARGE_INTEGER qpf;
    if (!qpf.QuadPart)
       QueryPerformanceFrequency(&qpf);
@@ -1833,20 +1837,38 @@ vgpuBltSource(PTRITON_DEVICE pD, PTRITON_RESOURCE src, BOOL *pAsync)
       if (vgpu_tearcheck_enabled())
          vgpu_tearcheck((const uint8_t *)m.pData, m.RowPitch, (LONG)d.Width, (LONG)d.Height, d.Format);
       const UINT row = d.Width * 4;
-      for (UINT y = 0; y < d.Height; y++) {
-         const uint8_t *s = (const uint8_t *)m.pData + (SIZE_T)y * m.RowPitch;
-         uint8_t *t = (uint8_t *)lock.pData + (SIZE_T)y * row;
-         /* s is a mapped host texture: uncached on Intel hosts, so read it once with the
-          * streaming copy and swizzle in the (cached) destination; one pass everywhere else */
-         const bool two_pass = swizzle && vgpu_gpu_memory_uncached();
+      const SIZE_T total = (SIZE_T)d.Height * row;
+      /* s is a mapped host texture: uncached on Intel hosts, so read it once with the
+       * streaming copy and swizzle in the (cached) destination; one pass everywhere else */
+      const bool two_pass = swizzle && vgpu_gpu_memory_uncached();
+      /* Contiguous row-copy fast-path: when the mapped staging rows carry no padding the
+       * whole frame is contiguous in both the source mapping and the coherent destination,
+       * so copy (and swizzle) it in one pass instead of Height per-row copies. */
+      if (m.RowPitch == row) {
          if (!swizzle || two_pass)
-            vgpu_copy_from_gpu(t, s, row);
+            vgpu_copy_from_gpu(lock.pData, m.pData, total);
          if (swizzle) {
-            const uint32_t *s32 = two_pass ? (const uint32_t *)t : (const uint32_t *)s;
-            uint32_t *t32 = (uint32_t *)t;
-            for (UINT x = 0; x < d.Width; x++) {
-               const uint32_t p = s32[x]; /* RGBA in memory -> BGRA */
-               t32[x] = (p & 0xff00ff00u) | ((p & 0xffu) << 16) | ((p >> 16) & 0xffu);
+            const uint32_t *s32 = two_pass ? (const uint32_t *)lock.pData : (const uint32_t *)m.pData;
+            uint32_t *t32 = (uint32_t *)lock.pData;
+            const SIZE_T pixels = (SIZE_T)d.Width * d.Height;
+            for (SIZE_T i = 0; i < pixels; i++) {
+               const uint32_t p = s32[i]; /* RGBA in memory -> BGRA */
+               t32[i] = (p & 0xff00ff00u) | ((p & 0xffu) << 16) | ((p >> 16) & 0xffu);
+            }
+         }
+      } else {
+         for (UINT y = 0; y < d.Height; y++) {
+            const uint8_t *s = (const uint8_t *)m.pData + (SIZE_T)y * m.RowPitch;
+            uint8_t *t = (uint8_t *)lock.pData + (SIZE_T)y * row;
+            if (!swizzle || two_pass)
+               vgpu_copy_from_gpu(t, s, row);
+            if (swizzle) {
+               const uint32_t *s32 = two_pass ? (const uint32_t *)t : (const uint32_t *)s;
+               uint32_t *t32 = (uint32_t *)t;
+               for (UINT x = 0; x < d.Width; x++) {
+                  const uint32_t p = s32[x]; /* RGBA in memory -> BGRA */
+                  t32[x] = (p & 0xff00ff00u) | ((p & 0xffu) << 16) | ((p >> 16) & 0xffu);
+               }
             }
          }
       }

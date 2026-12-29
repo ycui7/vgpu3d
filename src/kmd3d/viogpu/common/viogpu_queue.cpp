@@ -691,7 +691,6 @@ bool CtrlQueue::CreateResourceBlob(UINT res_id, UINT ctx_id, VIOGPU_RESOURCE_BLO
 
     cmd->hdr.type = VIRTIO_GPU_CMD_RESOURCE_CREATE_BLOB;
     cmd->hdr.ctx_id = ctx_id;
-    cmd->hdr.flags |= VIRTIO_GPU_FLAG_FENCE;
     cmd->hdr.fence_id = InterlockedIncrement64(&m_FenceIdr/*[ring_idx]*/);
     cmd->resource_id = res_id;
     cmd->blob_mem = options->blob_mem;
@@ -784,7 +783,6 @@ void CtrlQueue::DestroyCtx(UINT ctx_id, void (*complete_cb)(void *, void *, void
     RtlZeroMemory(cmd, sizeof(*cmd));
 
     cmd->hdr.type = VIRTIO_GPU_CMD_CTX_DESTROY;
-    cmd->hdr.flags |= VIRTIO_GPU_FLAG_FENCE;
     cmd->hdr.fence_id = InterlockedIncrement64(&m_FenceIdr/*[0]*/);
     cmd->hdr.ctx_id = ctx_id;
 
@@ -931,7 +929,6 @@ void CtrlQueue::CtxResource(bool attach, UINT ctx_id, UINT res_id)
 
     cmd->hdr.type = attach ? VIRTIO_GPU_CMD_CTX_ATTACH_RESOURCE : VIRTIO_GPU_CMD_CTX_DETACH_RESOURCE;
     cmd->hdr.ctx_id = ctx_id;
-    cmd->hdr.flags |= VIRTIO_GPU_FLAG_FENCE;
     cmd->hdr.fence_id = InterlockedIncrement64(&m_FenceIdr/*[ring_idx]*/);
     cmd->resource_id = res_id;
 
@@ -955,7 +952,6 @@ BOOLEAN CtrlQueue::CtxResourceSync(bool attach, UINT ctx_id, UINT res_id)
 
     cmd->hdr.type = attach ? VIRTIO_GPU_CMD_CTX_ATTACH_RESOURCE : VIRTIO_GPU_CMD_CTX_DETACH_RESOURCE;
     cmd->hdr.ctx_id = ctx_id;
-    cmd->hdr.flags |= VIRTIO_GPU_FLAG_FENCE;
     cmd->hdr.fence_id = InterlockedIncrement64(&m_FenceIdr);
     cmd->resource_id = res_id;
 
@@ -1003,9 +999,8 @@ BOOLEAN CtrlQueue::SubmitCommand(void *cmdbuf, ULONG size, ULONG ctx_id, BOOL ha
     cmd->hdr.type = VIRTIO_GPU_CMD_SUBMIT_3D;
     cmd->size = size;
 
-    cmd->hdr.flags |= VIRTIO_GPU_FLAG_FENCE;
-    if (has_ring) {
-        cmd->hdr.flags |= VIRTIO_GPU_FLAG_RING_IDX;
+    if (has_ring && ring_idx != 0) {
+        cmd->hdr.flags |= VIRTIO_GPU_FLAG_FENCE | VIRTIO_GPU_FLAG_RING_IDX;
         cmd->hdr.ring_idx = (UCHAR) ring_idx;
     } else {
         // assert(ring_idx == 0);
@@ -1064,9 +1059,8 @@ BOOLEAN CtrlQueue::TransferHostCmd(bool to_host,
     cmd->stride = options->stride;
     cmd->layer_stride = options->layer_stride;
 
-    cmd->hdr.flags |= VIRTIO_GPU_FLAG_FENCE;
-    if (has_ring) {
-        cmd->hdr.flags |= VIRTIO_GPU_FLAG_RING_IDX;
+    if (has_ring && ring_idx != 0) {
+        cmd->hdr.flags |= VIRTIO_GPU_FLAG_FENCE | VIRTIO_GPU_FLAG_RING_IDX;
         cmd->hdr.ring_idx = (UCHAR) ring_idx;
     } else {
         // assert(ring_idx == 0);
@@ -1102,7 +1096,6 @@ BOOLEAN CtrlQueue::ResourceMapBlob(UINT res_id, UINT ctx_id, ULONGLONG offset, v
     RtlZeroMemory(cmd, sizeof(*cmd));
 
     cmd->hdr.type = VIRTIO_GPU_CMD_RESOURCE_MAP_BLOB;
-    cmd->hdr.flags |= VIRTIO_GPU_FLAG_FENCE;
     cmd->hdr.fence_id = InterlockedIncrement64(&m_FenceIdr/*[0]*/);
     cmd->hdr.ctx_id = ctx_id;
     cmd->resource_id = res_id;
@@ -1139,7 +1132,6 @@ BOOLEAN CtrlQueue::ResourceMapBlobSync(UINT res_id, UINT ctx_id, ULONGLONG offse
     RtlZeroMemory(cmd, sizeof(*cmd));
 
     cmd->hdr.type = VIRTIO_GPU_CMD_RESOURCE_MAP_BLOB;
-    cmd->hdr.flags |= VIRTIO_GPU_FLAG_FENCE;
     cmd->hdr.fence_id = InterlockedIncrement64(&m_FenceIdr /*[0]*/);
     cmd->hdr.ctx_id = ctx_id;
     cmd->resource_id = res_id;
@@ -1200,7 +1192,6 @@ BOOLEAN CtrlQueue::ResourceUnmapBlob(UINT res_id, UINT ctx_id, void (*complete_c
     RtlZeroMemory(cmd, sizeof(*cmd));
 
     cmd->hdr.type = VIRTIO_GPU_CMD_RESOURCE_UNMAP_BLOB;
-    cmd->hdr.flags |= VIRTIO_GPU_FLAG_FENCE;
     cmd->hdr.fence_id = InterlockedIncrement64(&m_FenceIdr/*[0]*/);
     cmd->hdr.ctx_id = ctx_id;
     cmd->resource_id = res_id;
@@ -1237,7 +1228,6 @@ BOOLEAN CtrlQueue::ResourceUnmapBlobSync(UINT res_id, UINT ctx_id)
     RtlZeroMemory(cmd, sizeof(*cmd));
 
     cmd->hdr.type = VIRTIO_GPU_CMD_RESOURCE_UNMAP_BLOB;
-    cmd->hdr.flags |= VIRTIO_GPU_FLAG_FENCE;
     cmd->hdr.fence_id = InterlockedIncrement64(&m_FenceIdr /*[0]*/);
     cmd->hdr.ctx_id = ctx_id;
     cmd->resource_id = res_id;
@@ -1286,7 +1276,6 @@ void CtrlQueue::DestroyResource(UINT res_id, void (*complete_cb)(void *, void *,
     RtlZeroMemory(cmd, sizeof(*cmd));
 
     cmd->hdr.type = VIRTIO_GPU_CMD_RESOURCE_UNREF;
-    cmd->hdr.flags |= VIRTIO_GPU_FLAG_FENCE;
     cmd->hdr.fence_id = InterlockedIncrement64(&m_FenceIdr/*[0]*/);
     cmd->resource_id = res_id;
 

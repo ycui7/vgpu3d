@@ -2,7 +2,7 @@
 
 This file governs multi-session agent work for **benchmarking and optimizing `vgpu3d`** across **GDI, Win32, OpenGL, Vulkan, DirectX (D2D/D3D9/D3D11/D3D12), and OpenCL** workloads (both 2D and 3D, console and RDP).
 
-Read `CLAUDE.md`, `README.md`, and the newest sections of `docs/STATUS.md` before making any architectural changes. All ground rules in `CLAUDE.md` apply here.
+Read `AGENT-NOTES.md`, `README.md`, and the newest sections of `docs/STATUS.md` before making any architectural changes. All ground rules in `AGENT-NOTES.md` apply here.
 
 ---
 
@@ -23,7 +23,7 @@ Read `CLAUDE.md`, `README.md`, and the newest sections of `docs/STATUS.md` befor
   - Keep `fix/rdp-hardware-accel` clean for the upstream RDP PR.
   - Do all benchmarking and optimization work on a dedicated branch (e.g. `perf/benchmark-and-optimize`) branched from `fix/rdp-hardware-accel` (or `main`).
   - Commit only when explicitly asked; never push unprompted.
-- **ABI & patch sync (from `CLAUDE.md`):**
+- **ABI & patch sync (from `AGENT-NOTES.md`):**
   - Keep `src/kmd3d/viogpu/shared/viogpum.h` and `upstream/triton/mesa/src/virtio/virtio-gpu/wddm_hw.h` identical (except `static __inline` vs `static inline`).
   - Keep `patches/triton-mesa-vgpu-m1.patch` and `patches/dxvk-vgpu.patch` in sync with `upstream/triton/mesa` and `upstream/dxvk` (`git diff --abbrev=8` for DXVK).
   - Never modify AI-restricted Mesa directories; follow `upstream/triton/mesa/AGENTS.md`.

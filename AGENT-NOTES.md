@@ -1,4 +1,4 @@
-# CLAUDE.md: notes for AI agents working in this repo
+# AGENT-NOTES.md: notes for AI agents working in this repo
 
 Windows 11 guest GPU driver for QEMU/KVM virtio-gpu: a WDDM kernel driver plus Venus (Vulkan),
 Triton DDI + DXVK (D3D10/11) and Zink (OpenGL) user-mode drivers, 64- and 32-bit.

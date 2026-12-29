@@ -4006,6 +4006,15 @@ BOOLEAN VioGpuAdapter::DwmComposing(ULONGLONG now)
     }
     const ULONGLONG vsync = (ULONGLONG)InterlockedCompareExchange64(&m_VsyncTime, 0, 0);
     const ULONGLONG end = (ULONGLONG)InterlockedCompareExchange64(&m_DwmEndTime, 0, 0);
+    // Under RDP / blob scanout the UMD presents through the scanout blob and
+    // never sends FB_PRESENT frame brackets, so m_DwmEndTime stays 0 while
+    // DWM's vsync still stamps m_VsyncTime.  Treating that as composing parks
+    // every blt-present copy on BltThread's kernel timer with no END to wait
+    // for; return FALSE so those copies run immediately.
+    if (end == 0 && !m_FbPresentActive)
+    {
+        return FALSE;
+    }
     return vsync > end && now - vsync < VIOGPU_DWM_COMPOSE_WINDOW_100NS;
 }
 

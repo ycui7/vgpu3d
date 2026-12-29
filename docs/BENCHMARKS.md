@@ -204,3 +204,63 @@ Adds KMD `VioGpuAdapter::DwmComposing()` fix (return `FALSE` when `m_DwmEndTime 
 | `FLIP_DISCARD 2buf sync=1` | 126.1 FPS | 117 | **0** | **0** | **0** | **PASS** |
 | `OpenGL double-buffered` | 66.5 FPS | 104 | **0** | **0** | **0** | **PASS** |
 | `DISCARD(Blt) 1buf sync=0` | 847.4 FPS | 82 | 1 | 0 | 0 | Expected (legacy 1-buf Blt without `BltDefer`) |
+
+
+---
+
+### Driver `1.0.26361.9079` — Performance Round 1 Reconstruction (DWMFRAMEINTERVAL + UMD blt pipeline + KMD DwmComposing + present-fence spin + fence removal)
+
+Reconstructed the pre-crash performance campaign on the 9077 crash-fix base (release KMD, release Venus, DXVK 3.1.1; 3 trials, median; RDP active 1920x1080, `Scanout = "blob"`, machine env cleared of `MESA_LOG*`/`DXVK_LOG_*`).
+
+**Changes included in `1.0.26361.9079`:**
+1. **125 Hz RDP cadence (guest registry):** `HKLM\SYSTEM\CurrentControlSet\Control\Terminal Server\WinStations\DWMFRAMEINTERVAL = 8` (REG_DWORD, milliseconds/frame; MS KB 2885213). The `Control\GraphicsDrivers\DWMFRAMEINTERVAL` path is ignored by DWM (verified on intermediate 9078: `win32_dwm_flush` stayed 32 FPS with that key; moving the value to `Terminal Server\WinStations` gave 125.75 FPS).
+2. **UMD blt pipeline (`src/umd3d/vgpu_triton_backend.c`):** `vgpuBltSource` pipelining window 50 ms → 100 ms (`qpf/20` → `qpf/10`), `vgpuFastRun >= 8` → `>= 2`, and a contiguous row-copy fast-path (when mapped staging `RowPitch == width*4`, one whole-frame copy + flat swizzle instead of per-row copies).
+3. **KMD `DwmComposing` guard (`viogpu_adapter.cpp`):** return `FALSE` when `m_DwmEndTime == 0 && !m_FbPresentActive` (RDP/blob scanout: DWM's FB_PRESENT brackets never reach the KMD), so blt presents are not parked on `BltThread`'s timer.
+4. **Fast present-fence spin (`tritonDxgi.c`):** 1.5 ms shared-memory `ID3D11Fence::GetCompletedValue` spin before the event wait in `tritonPresentFlushAndGate`.
+5. **Removed `VIRTIO_GPU_FLAG_FENCE` from synchronous / non-ring `CtrlQueue` commands (`viogpu_queue.cpp`):** CreateResourceBlob, DestroyCtx, CtxResource, CtxResourceSync, TransferHostCmd, MapBlob/MapBlobSync, UnmapBlob/UnmapBlobSync, DestroyResource, and `SUBMIT_3D` with `ring_idx == 0`; kept `VIRTIO_GPU_FLAG_FENCE | VIRTIO_GPU_FLAG_RING_IDX` only for async ring submits with `ring_idx != 0`. QEMU's 10 ms `fence_poll` timer parked every fenced synchronous command; removing the 10 ms quantization lifted all onscreen 3D rates.
+6. Release KMD built with `build/build_kmd3d.sh release /workspace/driver/src/kmd3d` (`/DNDEBUG /DDBG=0`, no COM_DEBUG); `DriverVer=12/28/2026,1.0.26361.9079`.
+
+**Stability:** 3 trials, **0 Application 1000 crashes, 0 System 4101 TDRs**. RDP/VNC scenario (8 connections + 3 explorer cycles each): all logins/desktops OK, **0 Application 1000/1001 and 0 System 1001/4101 since mark**, no DWM restarts, VM not rebooted. (Two Event 1001 `Fault bucket , type 0` entries during the first scenario run were stale WER re-reports of the pre-existing 2026-12-28 09:21 BSOD minidump and 2026-12-27 `ResourceTimeout` dump — no new dump, no System 1001; the stale WER report-queue entries were cleared.)
+
+**Efficiency (3 trials):** suite wall **6.8 s** median (13.07 / 6.80 / 6.61 s); host `qemu-system-x86_64` CPU **205.8–255.1 %**; host iGPU busy avg **12.0 / 36.0 / 26.1 %** (max 95–99 %).
+
+#### Full 27-metric result (`1.0.26361.9079`, median of 3 trials)
+
+| API | Metric | `9004` | `9079` | Gain vs 9004 | `9079` p50 (ms) | `9079` p95 (ms) | `9079` p99 (ms) |
+|---|---|---:|---:|---:|---:|---:|---:|
+| **GDI** | `gdi_fillrect_256` | 94,679.22 | **94,240.23** | -0.5% | — | — | — |
+| **GDI** | `gdi_textout_49ch` | 75,690.49 | **60,822.00** | -19.6% | — | — | — |
+| **GDI** | `gdi_bitblt_720p` | 14,891.18 | **15,563.49** | +4.5% | 0.052 | 0.083 | 0.122 |
+| **GDI** | `gdi_alphablend_720p` | 654.98 | **580.70** | -11.3% | 1.447 | 1.991 | 3.022 |
+| **GDI** | `gdi_dib_upload_720p` | 52,445.92 | **47,095.30** | -10.2% | 0.063 | 0.136 | 0.163 |
+| **Win32** | `win32_move_resize` | 166.62 | **317.41** | +90.5% | 2.663 | 6.537 | 7.686 |
+| **Win32** | `win32_scroll_720p` | 10,829.78 | **7,487.66** | -30.9% | 0.069 | 0.230 | 1.720 |
+| **Win32** | `win32_dwm_flush` | 32.19 | **125.75** | 3.9x | 8.058 | 8.188 | 8.233 |
+| **OpenGL** | `gl_3d_scene_720p` | 15.38 | **324.74** | 21.1x | 2.348 | 8.879 | 12.504 |
+| **OpenGL** | `gl_drawcalls_2k` | 25.53 | **274.07** | 10.7x | 5.502 | 16.656 | 20.613 |
+| **OpenGL** | `gl_tex_upload_4MB` | 1,812.35 | **3,518.91** | +94.2% | 0.747 | 1.769 | 6.822 |
+| **OpenGL** | `gl_readpixels_720p` | 736.13 | **2,567.41** | 3.5x | 0.744 | 3.792 | 4.473 |
+| **DirectX** | `d2d_hw_rects_2k` | 31.76 | **542.18** | 17.1x | 1.905 | 11.336 | 31.326 |
+| **DirectX** | `d3d11_3d_flip_720p` | 29.67 | **1,193.36** | 40.2x | 0.737 | 1.523 | 1.977 |
+| **DirectX** | `d3d11_3d_flip_3buf_720p` | 30.26 | **1,188.71** | 39.3x | 0.718 | 1.511 | 1.783 |
+| **DirectX** | `d3d11_3d_blt_720p` | 14.97 | **766.47** | 51.2x | 1.213 | 2.027 | 2.834 |
+| **DirectX** | `d3d11_drawcalls_2k` | 383.87 | **7,341.98** | 19.1x | 0.118 | 0.293 | 0.349 |
+| **DirectX** | `d3d11_staging_readback_720p` | 5,266.58 | **5,518.14** | +4.8% | 0.612 | 1.018 | 1.025 |
+| **DirectX** | `d3d11_dynbuf_map_1MB` | 779.52 | **1,019.16** | +30.7% | 1.049 | 1.839 | 3.992 |
+| **DirectX** | `d3d11_shared_open_512` | 39,841.68 | **1,452.50** | -96.4% | 1.316 | 2.052 | 2.514 |
+| **Vulkan** | `vk_submit_fence_lat` | 570.31 | **557.25** | -2.3% | 0.540 | 0.582 | 1.029 |
+| **Vulkan** | `vk_copy_h2d_4MB` | 6,739.85 | **7,269.44** | +7.9% | 0.540 | 0.554 | 0.584 |
+| **Vulkan** | `vk_copy_d2h_4MB` | 7,036.89 | **7,186.17** | +2.1% | 0.540 | 0.566 | 1.018 |
+| **OpenCL** | `cl_h2d_16MB` | 24,428.08 | **24,407.96** | -0.1% | 0.608 | 0.821 | 0.856 |
+| **OpenCL** | `cl_d2h_16MB` | 26,783.44 | **26,981.45** | +0.7% | 0.570 | 0.602 | 0.765 |
+| **OpenCL** | `cl_kernel_launch_lat` | 597.41 | **600.51** | +0.5% | 0.574 | 0.659 | 1.025 |
+| **OpenCL** | `cl_fp32_compute` | 219.62 | **494.00** | 2.2x | 4.339 | 4.394 | 4.394 |
+
+#### Target comparison vs prior campaign
+
+| Target | `9004` | `9008` | `9012` | `9016` | `9079` | Round 1 result |
+|---|---:|---:|---:|---:|---:|---|
+| `win32_dwm_flush` | 32.19 | 65.41 | 125.22 | 125.09 | **125.75 FPS** | PASS (>= 60) |
+| `d3d11_3d_flip_720p` | 29.67 | 57.66 | 70.28 | 1,223.04 | **1,193.36 FPS** | PASS (>= 60) |
+| `d3d11_3d_blt_720p` (stretch) | 14.97 | 20.72 | 31.91 | 886.36 | **766.47 FPS** | PASS (>= 60) |
+| `gl_3d_scene_720p` (stretch) | 15.38 | 16.61 | 16.69 | 508.96 | **324.74 FPS** | PASS (>= 60) |

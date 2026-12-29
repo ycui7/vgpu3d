@@ -6,12 +6,12 @@
 #        bench.sh orbit    - 72-step scripted orbit, prints ORBIT avg/median/p90/fps
 set -eu
 D=$(cd "$(dirname "$0")" && pwd)
-T=${CLAUDE_JOB_DIR:-/tmp}/fusion-bench; mkdir -p "$T"
+T=${VGPU_JOB_DIR:-/tmp}/fusion-bench; mkdir -p "$T"
 H=(-H 'Host: 127.0.0.1:27182' -H 'Content-Type: application/json' -H 'Accept: application/json, text/event-stream')
 pgrep -f "27182:127.0.0.1:27182" >/dev/null ||
   ssh -f -N -o ExitOnForwardFailure=yes ${VGPU_SSH:?set VGPU_SSH to the guest ssh arguments} -L 27182:127.0.0.1:27182
 curl -s -D "$T/h.txt" -o /dev/null "${H[@]}" --max-time 20 http://127.0.0.1:27182/mcp \
-  -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"claude","version":"1"}}}'
+  -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"vgpu3d-client","version":"1"}}}'
 SID=$(grep -i '^mcp-session-id' "$T/h.txt" | awk '{print $2}' | tr -d '\r')
 curl -s -o /dev/null "${H[@]}" -H "Mcp-Session-Id: $SID" http://127.0.0.1:27182/mcp -d '{"jsonrpc":"2.0","method":"notifications/initialized"}'
 
