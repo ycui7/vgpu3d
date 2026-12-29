@@ -1,5 +1,5 @@
 diff --git a/meson.build b/meson.build
-index 4964301b..99c86a0c 100644
+index 4964301..99c86a0 100644
 --- a/meson.build
 +++ b/meson.build
 @@ -125,7 +125,9 @@ if platform == 'windows'
@@ -14,7 +14,7 @@ index 4964301b..99c86a0c 100644
  else
    dxvk_abi_version = '0'
 diff --git a/src/d3d11/d3d11.def b/src/d3d11/d3d11.def
-index d406ba0b..23249cc9 100644
+index d406ba0..23249cc 100644
 --- a/src/d3d11/d3d11.def
 +++ b/src/d3d11/d3d11.def
 @@ -1,4 +1,3 @@
@@ -23,7 +23,7 @@ index d406ba0b..23249cc9 100644
      D3D11CoreCreateDevice @18
      D3D11CreateDevice @22
 diff --git a/src/d3d11/d3d11_context.cpp b/src/d3d11/d3d11_context.cpp
-index 487bcf58..50fe257f 100644
+index 487bcf5..50fe257 100644
 --- a/src/d3d11/d3d11_context.cpp
 +++ b/src/d3d11/d3d11_context.cpp
 @@ -6,6 +6,35 @@
@@ -116,7 +116,7 @@ index 487bcf58..50fe257f 100644
      // We need a different code path for buffers
      D3D11_RESOURCE_DIMENSION resourceType;
 diff --git a/src/d3d11/d3d11_context_imm.cpp b/src/d3d11/d3d11_context_imm.cpp
-index 2120f718..6f0f1593 100644
+index 2120f71..6f0f159 100644
 --- a/src/d3d11/d3d11_context_imm.cpp
 +++ b/src/d3d11/d3d11_context_imm.cpp
 @@ -91,7 +91,31 @@ namespace dxvk {
@@ -191,7 +191,7 @@ index 2120f718..6f0f1593 100644
    
    
 diff --git a/src/d3d11/d3d11_device.cpp b/src/d3d11/d3d11_device.cpp
-index 97df7a07..569318b1 100644
+index 97df7a0..569318b 100644
 --- a/src/d3d11/d3d11_device.cpp
 +++ b/src/d3d11/d3d11_device.cpp
 @@ -34,6 +34,94 @@
@@ -382,10 +382,14 @@ index 97df7a07..569318b1 100644
    
    
 diff --git a/src/d3d11/d3d11_interop.cpp b/src/d3d11/d3d11_interop.cpp
-index 04fef383..8d6d9e64 100644
+index 04fef38..6a3cc6c 100644
 --- a/src/d3d11/d3d11_interop.cpp
 +++ b/src/d3d11/d3d11_interop.cpp
-@@ -157,4 +157,48 @@ namespace dxvk {
+@@ -154,7 +154,53 @@ namespace dxvk {
+       return S_OK;
+     } catch (const DxvkError& e) {
+       Logger::err(e.message());
++      OutputDebugStringA(("D3D11ERR: " + e.message() + "\n").c_str());
        return E_INVALIDARG;
      }
    }
@@ -429,6 +433,7 @@ index 04fef383..8d6d9e64 100644
 +      return S_OK;
 +    } catch (const DxvkError& e) {
 +      Logger::err(e.message());
++      OutputDebugStringA(("D3D11ERR: " + e.message() + "\n").c_str());
 +      return E_INVALIDARG;
 +    }
 +  }
@@ -436,7 +441,7 @@ index 04fef383..8d6d9e64 100644
  }
 \ No newline at end of file
 diff --git a/src/d3d11/d3d11_interop.h b/src/d3d11/d3d11_interop.h
-index 48ee4c3b..15290807 100644
+index 48ee4c3..1529080 100644
 --- a/src/d3d11/d3d11_interop.h
 +++ b/src/d3d11/d3d11_interop.h
 @@ -56,6 +56,11 @@ namespace dxvk {
@@ -451,8 +456,32 @@ index 48ee4c3b..15290807 100644
      
    private:
      
+diff --git a/src/d3d11/d3d11_main.cpp b/src/d3d11/d3d11_main.cpp
+index 9e3a126..c566a94 100644
+--- a/src/d3d11/d3d11_main.cpp
++++ b/src/d3d11/d3d11_main.cpp
+@@ -101,6 +101,9 @@ extern "C" {
+         __uuidof(ID3D11Device),
+         reinterpret_cast<void**>(ppDevice));
+     } catch (const DxvkError& e) {
++#ifdef _WIN32
++      OutputDebugStringA(("D3D11ERR: D3D11InternalCreateDevice: " + e.message() + "\n").c_str());
++#endif
+       Logger::err(str::format("D3D11InternalCreateDevice: Failed to create D3D11 device: ", e.message()));
+       return E_FAIL;
+     }
+@@ -153,6 +156,9 @@ extern "C" {
+ 
+       if (FAILED(hr)) {
+         Logger::err("D3D11CreateDevice: Failed to create a DXGI factory");
++#ifdef _WIN32
++        OutputDebugStringA(str::format("D3D11ERR: D3D11CreateDevice: Failed to create a DXGI factory hr=", hr, "\n").c_str());
++#endif
+         return hr;
+       }
+ 
 diff --git a/src/d3d11/meson.build b/src/d3d11/meson.build
-index af2b7b27..065b3ff4 100644
+index af2b7b2..065b3ff 100644
 --- a/src/d3d11/meson.build
 +++ b/src/d3d11/meson.build
 @@ -72,7 +72,7 @@ d3d11_ld_args      = []
@@ -465,7 +494,7 @@ index af2b7b27..065b3ff4 100644
    d3d11_ld_args      += [ '-Wl,--version-script', join_paths(meson.current_source_dir(), 'd3d11.sym') ]
    d3d11_link_depends += files('d3d11.sym')
 diff --git a/src/dxgi/dxgi.def b/src/dxgi/dxgi.def
-index c5509571..63bb4ed9 100644
+index c550957..63bb4ed 100644
 --- a/src/dxgi/dxgi.def
 +++ b/src/dxgi/dxgi.def
 @@ -1,4 +1,3 @@
@@ -473,8 +502,49 @@ index c5509571..63bb4ed9 100644
  EXPORTS  
      CreateDXGIFactory @9
      CreateDXGIFactory1 @10
+diff --git a/src/dxgi/dxgi_factory.cpp b/src/dxgi/dxgi_factory.cpp
+index d89409e..bfb9e3b 100644
+--- a/src/dxgi/dxgi_factory.cpp
++++ b/src/dxgi/dxgi_factory.cpp
+@@ -12,6 +12,18 @@ namespace dxvk {
+   static Singleton<DxvkInstance>   g_dxvkInstance;
+   static Singleton<DxgiOptions>    g_dxgiOptions;
+ 
++  /* vgpu: replace a DxvkInstance whose Vulkan instance died (device removed on
++   * an RDP display transition).  Its Venus renderer is bound to the dead WDDM
++   * device, so reusing it makes every D3D11CreateDevice fail with E_FAIL. */
++  static Rc<DxvkInstance> acquireDxvkInstance() {
++    Rc<DxvkInstance> instance = g_dxvkInstance.acquire(0);
++    if (instance->wasDeviceLost()) {
++      g_dxvkInstance.invalidate(instance);
++      instance = g_dxvkInstance.acquire(0);
++    }
++    return instance;
++  }
++
+   static dxvk::mutex               s_globalHDRStateMutex;
+   static DXVK_VK_GLOBAL_HDR_STATE  s_globalHDRState{};
+ 
+@@ -80,7 +92,7 @@ namespace dxvk {
+ 
+ 
+   DxgiFactory::DxgiFactory(UINT Flags)
+-  : m_instance        (g_dxvkInstance.acquire(0)),
++  : m_instance        (acquireDxvkInstance()),
+     m_interop         (this),
+     m_options         (g_dxgiOptions.acquire(m_instance->config())),
+     m_monitorInfo     (this, *m_options),
+@@ -136,7 +148,7 @@ namespace dxvk {
+   
+   DxgiFactory::~DxgiFactory() {
+     g_dxgiOptions.release();
+-    g_dxvkInstance.release();
++    g_dxvkInstance.release(m_instance);
+   }
+   
+   
 diff --git a/src/dxgi/dxgi_interfaces.h b/src/dxgi/dxgi_interfaces.h
-index 0eaf992b..c8d3052d 100644
+index 0eaf992..c8d3052 100644
 --- a/src/dxgi/dxgi_interfaces.h
 +++ b/src/dxgi/dxgi_interfaces.h
 @@ -423,6 +423,15 @@ IDXGIVkInteropDevice1 : public IDXGIVkInteropDevice {
@@ -493,8 +563,66 @@ index 0eaf992b..c8d3052d 100644
  };
  
  /**
+diff --git a/src/dxvk/dxvk_adapter.cpp b/src/dxvk/dxvk_adapter.cpp
+index 96dfa5d..2435b4c 100644
+--- a/src/dxvk/dxvk_adapter.cpp
++++ b/src/dxvk/dxvk_adapter.cpp
+@@ -197,15 +197,28 @@ namespace dxvk {
+ 
+ 
+   Rc<DxvkDevice> DxvkAdapter::createDevice() {
+-    Rc<DxvkDevice> device = createDevice(false);
+-
+-    if (!device)
+-      device = createDevice(true);
+-
+-    if (!device)
+-      throw DxvkError("Failed to initialize DXVK device.");
+-
+-    return device;
++    try {
++      Rc<DxvkDevice> device = createDevice(false);
++
++      if (!device)
++        device = createDevice(true);
++
++      if (!device)
++        throw DxvkError("Failed to initialize DXVK device.");
++
++      return device;
++    } catch (const DxvkError& e) {
++      // vgpu: any failure bringing up the Vulkan device on this instance
++      // (vkCreateDevice, timeline semaphores, built-in pipelines) means the
++      // Venus renderer behind the process-wide DxvkInstance died with its
++      // WDDM device.  Mark the instance lost so the next D3D11CreateDevice
++      // gets a fresh Vulkan instance/renderer instead of failing forever.
++      m_instance->markDeviceLost();
++#ifdef _WIN32
++      OutputDebugStringA(("DXVK: device create failed: " + e.message() + "\n").c_str());
++#endif
++      throw;
++    }
+   }
+ 
+ 
+@@ -290,6 +303,15 @@ namespace dxvk {
+     VkResult vr = vk->vkCreateDevice(m_handle, &deviceInfo, nullptr, &device);
+ 
+     if (vr) {
++      // vgpu: the Venus renderer behind the process-wide DxvkInstance died
++      // with its WDDM device (RDP display-mode transition).  Mark the
++      // instance lost so the next DXGI factory creation replaces it with a
++      // fresh Vulkan instance/renderer instead of failing forever.
++      m_instance->markDeviceLost();
++#ifdef _WIN32
++      OutputDebugStringA(str::format("DXVK: vkCreateDevice failed vr=", vr,
++        safeMode ? " (safe mode)" : "", "\n").c_str());
++#endif
+       Logger::err(str::format("Failed to create Vulkan device: ", vr,
+         safeMode ? "" : ", retrying 'safe mode'."));
+       return nullptr;
 diff --git a/src/dxvk/dxvk_cs.cpp b/src/dxvk/dxvk_cs.cpp
-index 06f6aa48..d7fd8904 100644
+index 06f6aa4..d7fd890 100644
 --- a/src/dxvk/dxvk_cs.cpp
 +++ b/src/dxvk/dxvk_cs.cpp
 @@ -247,7 +247,20 @@ namespace dxvk {
@@ -519,11 +647,72 @@ index 06f6aa48..d7fd8904 100644
  
            if (entry.seq) {
              // Use a separate mutex for the chunk counter, this will only
+diff --git a/src/dxvk/dxvk_device.cpp b/src/dxvk/dxvk_device.cpp
+index 0221825..6b7d965 100644
+--- a/src/dxvk/dxvk_device.cpp
++++ b/src/dxvk/dxvk_device.cpp
+@@ -33,7 +33,7 @@ namespace dxvk {
+       if (D3DKMTCreateDevice(&create))
+         Logger::warn("Failed to create D3DKMT device");
+       else
+-        m_kmtLocal = create.hDevice;
++        m_kmtDevice.handle = create.hDevice;
+     }
+ 
+     determineShaderOptions();
+@@ -45,13 +45,19 @@ namespace dxvk {
+   }
+   
+   
+-  DxvkDevice::~DxvkDevice() {
+-    if (m_kmtLocal) {
++  DxvkDevice::KmtDeviceHandle::~KmtDeviceHandle() {
++    // audit D-2/L-4: declared before m_objects, so this runs after the memory
++    // allocator freed its allocations (which destroy their KMT resources via
++    // DxvkDevice::kmtLocal()).
++    if (handle) {
+       D3DKMT_DESTROYDEVICE destroy = { };
+-      destroy.hDevice = m_kmtLocal;
++      destroy.hDevice = handle;
+       D3DKMTDestroyDevice(&destroy);
+     }
++  }
+ 
++
++  DxvkDevice::~DxvkDevice() {
+     // If we are being destroyed during/after DLL process detachment
+     // from TerminateProcess, etc, our CS threads are already destroyed
+     // and we cannot synchronize against them.
 diff --git a/src/dxvk/dxvk_device.h b/src/dxvk/dxvk_device.h
-index 7fb070d5..81c960f9 100644
+index 7fb070d..bb2d286 100644
 --- a/src/dxvk/dxvk_device.h
 +++ b/src/dxvk/dxvk_device.h
-@@ -264,6 +264,13 @@ namespace dxvk {
+@@ -83,6 +83,15 @@ namespace dxvk {
+     friend class DxvkContext;
+     friend class DxvkSubmissionQueue;
+     friend class DxvkDescriptorPoolTracker;
++  private:
++    // audit D-2/L-4: hold the D3DKMT device handle in a member declared before
++    // m_objects so it is destroyed AFTER the memory allocator has freed its
++    // allocations; those allocations destroy their KMT resources through
++    // kmtLocal(), which was previously a closed handle.
++    struct KmtDeviceHandle {
++      D3DKMT_HANDLE handle = 0;
++      ~KmtDeviceHandle();
++    };
+   public:
+     
+     DxvkDevice(
+@@ -125,7 +134,7 @@ namespace dxvk {
+      * \returns \c 0 if there's no matching D3DKMT device
+      */
+     D3DKMT_HANDLE kmtLocal() const {
+-      return m_kmtLocal;
++      return m_kmtDevice.handle;
+     }
+ 
+     /**
+@@ -264,6 +273,13 @@ namespace dxvk {
        return m_submissionQueue.getLastError();
      }
  
@@ -537,8 +726,17 @@ index 7fb070d5..81c960f9 100644
      /**
       * \brief Queries mapped image subresource layout
       *
+@@ -755,7 +771,7 @@ namespace dxvk {
+     Rc<DxvkInstance>            m_instance;
+     Rc<DxvkAdapter>             m_adapter;
+     Rc<vk::DeviceFn>            m_vkd;
+-    D3DKMT_HANDLE               m_kmtLocal = 0;
++    KmtDeviceHandle             m_kmtDevice;
+ 
+     DxvkDebugFlags              m_debugFlags;
+     DxvkDeviceQueueSet          m_queues;
 diff --git a/src/dxvk/dxvk_image.cpp b/src/dxvk/dxvk_image.cpp
-index 3b5b7390..17f1e2d3 100644
+index 3b5b739..17f1e2d 100644
 --- a/src/dxvk/dxvk_image.cpp
 +++ b/src/dxvk/dxvk_image.cpp
 @@ -157,7 +157,12 @@ namespace dxvk {
@@ -555,8 +753,83 @@ index 3b5b7390..17f1e2d3 100644
    }
  
  
+diff --git a/src/dxvk/dxvk_instance.h b/src/dxvk/dxvk_instance.h
+index 1b0263e..09dc208 100644
+--- a/src/dxvk/dxvk_instance.h
++++ b/src/dxvk/dxvk_instance.h
+@@ -1,5 +1,7 @@
+ #pragma once
+ 
++#include <atomic>
++
+ #include "../util/config/config.h"
+ 
+ #include "dxvk_adapter.h"
+@@ -190,6 +192,22 @@ namespace dxvk {
+     DxvkDebugFlags debugFlags() const {
+       return m_debugFlags;
+     }
++
++    /**
++     * \brief Marks the underlying Vulkan instance unusable (vgpu)
++     *
++     * The Venus renderer behind this instance died with its WDDM device
++     * (RDP display-mode transition).  DXGI's DxvkInstance is a process-wide
++     * singleton, so without invalidating it every later D3D11CreateDevice
++     * retries on the dead instance and fails.
++     */
++    void markDeviceLost() {
++      m_deviceLost.store(true, std::memory_order_release);
++    }
++
++    bool wasDeviceLost() const {
++      return m_deviceLost.load(std::memory_order_acquire);
++    }
+     
+   private:
+ 
+@@ -204,6 +222,8 @@ namespace dxvk {
+ 
+     DxvkDebugFlags            m_debugFlags = 0u;
+ 
++    std::atomic<bool>         m_deviceLost = false;
++
+     VkDebugUtilsMessengerEXT  m_messenger = VK_NULL_HANDLE;
+ 
+     std::vector<DxvkExtensionProvider*> m_extProviders;
+diff --git a/src/dxvk/dxvk_memory.cpp b/src/dxvk/dxvk_memory.cpp
+index fc18044..ddd5ac6 100644
+--- a/src/dxvk/dxvk_memory.cpp
++++ b/src/dxvk/dxvk_memory.cpp
+@@ -922,7 +922,11 @@ namespace dxvk {
+ 
+     DxvkDeviceMemory memory = { };
+ 
+-    for (auto typeIndex : bit::BitMask(requirements.memoryTypeBits & getMemoryTypeMask(allocationInfo.properties))) {
++    UINT mtMask = requirements.memoryTypeBits & getMemoryTypeMask(allocationInfo.properties);
++    if (!mtMask)
++      OutputDebugStringA(str::format("DXVKALLOC: dedicated: no memory type bits=", requirements.memoryTypeBits,
++        " props=", (uint32_t)allocationInfo.properties, " size=", requirements.size, "\n").c_str());
++    for (auto typeIndex : bit::BitMask(mtMask)) {
+       auto& type = m_memTypes[typeIndex];
+       memory = allocateDeviceMemory(type, requirements.size, next);
+ 
+@@ -1397,8 +1401,12 @@ namespace dxvk {
+     if (vk->vkAllocateMemory(vk->device(), &memoryInfo, nullptr, &result.memory)) {
+       freeEmptyChunksInHeap(*type.heap, VkDeviceSize(-1), high_resolution_clock::time_point());
+ 
+-      if (vk->vkAllocateMemory(vk->device(), &memoryInfo, nullptr, &result.memory))
++      VkResult vr2 = vk->vkAllocateMemory(vk->device(), &memoryInfo, nullptr, &result.memory);
++      if (vr2) {
++        OutputDebugStringA(str::format("DXVKALLOC: vkAllocateMemory failed type=", type.index,
++          " size=", size, " next=", (next ? "yes" : "no"), " vr=", (int)vr2, "\n").c_str());
+         return DxvkDeviceMemory();
++      }
+     }
+ 
+     // Technically redundant if EXT_memory_priority is also supported, but this shouldn't hurt
 diff --git a/src/dxvk/dxvk_queue.cpp b/src/dxvk/dxvk_queue.cpp
-index e705ed91..e6f1e1a5 100644
+index e705ed9..e6f1e1a 100644
 --- a/src/dxvk/dxvk_queue.cpp
 +++ b/src/dxvk/dxvk_queue.cpp
 @@ -20,6 +20,17 @@ namespace dxvk {
@@ -601,7 +874,7 @@ index e705ed91..e6f1e1a5 100644
  
        // Good time to invoke allocator tasks now since we
 diff --git a/src/dxvk/dxvk_queue.h b/src/dxvk/dxvk_queue.h
-index 5e056902..e5ef50b8 100644
+index 5e05690..e5ef50b 100644
 --- a/src/dxvk/dxvk_queue.h
 +++ b/src/dxvk/dxvk_queue.h
 @@ -110,6 +110,18 @@ namespace dxvk {
@@ -639,26 +912,11 @@ index 5e056902..e5ef50b8 100644
      }
  
      /**
-diff --git a/src/util/log/log.cpp b/src/util/log/log.cpp
-index 5158cd7e..ec26710d 100644
---- a/src/util/log/log.cpp
-+++ b/src/util/log/log.cpp
-@@ -159,7 +159,9 @@ namespace dxvk {
-         return pair.second;
-     }
-     
--    return LogLevel::Info;
-+    // vgpu: DXVK runs inside the WDDM driver for every D3D10/11 app, so don't
-+    // drop <app>_d3d11.log files into app folders unless DXVK_LOG_LEVEL asks.
-+    return LogLevel::None;
-   }
-   
- }
 diff --git a/src/util/util_singleton.h b/src/util/util_singleton.h
-index ee5fe56d..b16f7ecd 100644
+index ee5fe56..e753b82 100644
 --- a/src/util/util_singleton.h
 +++ b/src/util/util_singleton.h
-@@ -20,9 +20,14 @@ public:
+@@ -20,19 +20,52 @@ public:
    Rc<T> acquire(Args... constantArgs) {
      std::lock_guard lock(m_mutex);
  
@@ -674,3 +932,41 @@ index ee5fe56d..b16f7ecd 100644
      return m_object;
    }
  
+   void release() {
+     std::lock_guard lock(m_mutex);
+ 
++    if (!m_object || !m_useCount)
++      return;
++
+     if (!(--m_useCount))
+       m_object = nullptr;
+   }
+ 
++  // vgpu: release only the generation this caller acquired.  After an
++  // invalidate() (lost DxvkInstance replaced by a fresh one), an old object's
++  // destructor must not decrement the new instance's use count.
++  void release(const Rc<T>& object) {
++    std::lock_guard lock(m_mutex);
++
++    if (m_object != object)
++      return;
++
++    if (!(--m_useCount))
++      m_object = nullptr;
++  }
++
++  // vgpu: drop the current object from the singleton immediately.  Existing
++  // holders keep their own Rc and destroy it when they let go.
++  void invalidate(const Rc<T>& object) {
++    std::lock_guard lock(m_mutex);
++
++    if (m_object != object)
++      return;
++
++    m_object = nullptr;
++    m_useCount = 0;
++  }
++
+ private:
+ 
+   dxvk::mutex m_mutex;

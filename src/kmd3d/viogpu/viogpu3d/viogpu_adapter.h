@@ -304,7 +304,8 @@ class VioGpuAdapter final : public HandleBase<"VIOGADAP"_M, VioGpuAdapter>, IVio
         return m_PciResources.IsMSIEnabled();
     }
 
-    VioGpuAllocation *AllocationFromHandle(D3DKMT_HANDLE handle);
+    // All return a referenced allocation (audit L-5; caller Releases) or NULL.
+    VioGpuAllocation *AllocationFromHandle(D3DKMT_HANDLE handle, PEPROCESS pProcess = NULL);
     VioGpuResource *ResourceFromHandle(D3DKMT_HANDLE handle);
 
     // ---- allocation resolution under GpuMmu ------------------------------
@@ -318,27 +319,32 @@ class VioGpuAdapter final : public HandleBase<"VIOGADAP"_M, VioGpuAdapter>, IVio
     // paired DxgkDdiOpenAllocation back-to-back on the same thread, so creates
     // push here and in-create opens pop their own thread's entry.
     VOID PendingCreatePush(VioGpuAllocation *allocation);
-    VioGpuAllocation *PendingCreatePop(VOID);
+    VioGpuAllocation *PendingCreatePop(VOID); // returns a referenced allocation
     VOID PendingCreateRemove(VioGpuAllocation *allocation);
 
     // D3DKMT handle -> allocation bindings learned at DxgkDdiOpenAllocation,
     // the only place both are visible together.  The UMD's RES_INFO/RES_RELEASE
     // escapes resolve through this, as does AllocationByResIdRef.
-    VOID KmtMapInsert(D3DKMT_HANDLE handle, VioGpuAllocation *allocation);
+    VOID KmtMapInsert(D3DKMT_HANDLE handle, VioGpuAllocation *allocation, PEPROCESS pProcess = NULL);
     VOID KmtMapRemove(D3DKMT_HANDLE handle, VioGpuAllocation *allocation);
     VOID KmtMapRemoveByAllocation(VioGpuAllocation *allocation);
-    VioGpuAllocation *KmtMapLookup(D3DKMT_HANDLE handle);
+    VioGpuAllocation *KmtMapLookup(D3DKMT_HANDLE handle, PEPROCESS pProcess = NULL); // referenced result
 
     // Lookup cookie -> allocation, taken from the allocation private data
     // dxgkrnl replays at every open.  This is the only binding that survives a
     // cross-process open, where the create->open pairing (in-create opens
     // only) and the KMT map (seeded at first open) both miss.
-    VOID CookieMapInsert(ULONGLONG cookie, VioGpuAllocation *allocation);
+    BOOLEAN CookieMapInsert(ULONGLONG cookie, VioGpuAllocation *allocation);
     VOID CookieMapRemoveByAllocation(VioGpuAllocation *allocation);
-    VioGpuAllocation *CookieMapLookup(ULONGLONG cookie);
+    VioGpuAllocation *CookieMapLookup(ULONGLONG cookie); // referenced result
+    // Dedicated res_id -> owning (!IsImport) VioGpuAllocation registry.
+    VOID OwnerResInsert(UINT resId, VioGpuAllocation *allocation);
+    VOID OwnerResRemoveByAllocation(VioGpuAllocation *allocation);
 
     // Returns a referenced allocation (caller Releases) or NULL.
     VioGpuAllocation *AllocationByResIdRef(UINT resId);
+    // Returns the referenced OWNING (!IsImport) allocation for resId, or NULL.
+    VioGpuAllocation *OwnerAllocationByResIdRef(UINT resId);
     VioGpuAllocation *AllocationBySharedKmtForProcessRef(ULONG kmtGlobal, PEPROCESS pProcess);
     // Resolves an escape's lookup cookie, then its D3DKMT handle, to a
     // referenced allocation (caller Releases) or NULL.  Escape payloads are
@@ -358,11 +364,16 @@ class VioGpuAdapter final : public HandleBase<"VIOGADAP"_M, VioGpuAdapter>, IVio
         LIST_ENTRY entry;
         ULONGLONG key;
         VioGpuAllocation *allocation;
+        // audit H-2: D3DKMT handle values are per-session and reused on
+        // destroy; KMT-map entries are keyed by (handle, owner process) so a
+        // handle from another process/session can never resolve here.
+        PEPROCESS process;
     };
     KSPIN_LOCK m_PendingCreateLock;
     LIST_ENTRY m_PendingCreateList;
     LIST_ENTRY m_KmtMapList;
     LIST_ENTRY m_CookieMapList;
+    LIST_ENTRY m_OwnerResList;
 
     // Shmem suballocator, lazy-initialized on first ShmemAlloc.
     RTL_BITMAP m_ShmemBitmap;
@@ -926,7 +937,7 @@ class VioGpuAdapter final : public HandleBase<"VIOGADAP"_M, VioGpuAdapter>, IVio
     }
 
     NTSTATUS VioGpuAdapterInit();
-    void VioGpuAdapterClose(void);
+    void VioGpuAdapterClose(BOOLEAN removing = FALSE);
     NTSTATUS VirtIoDeviceInit(void);
     BOOLEAN AckFeature(UINT64 Feature);
 

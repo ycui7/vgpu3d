@@ -65,6 +65,10 @@ VioGpuDevice::VioGpuDevice(VioGpuAdapter *pAdapter) : m_Context(pAdapter), m_Vir
     DbgPrint(TRACE_LEVEL_VERBOSE, ("<--> %s\n", __FUNCTION__));
 
     m_pAdapter = pAdapter;
+    KeInitializeMutex(&m_AttachLock, 0);
+    InitializeListHead(&m_AttachList);
+    KeInitializeSpinLock(&m_AllocLock);
+    InitializeListHead(&m_AllocList);
     m_Process = PsGetCurrentProcess();
     if (m_Process != NULL)
     {
@@ -77,9 +81,23 @@ VioGpuDevice::~VioGpuDevice()
     PAGED_CODE();
     DbgPrint(TRACE_LEVEL_VERBOSE, ("<--> %s", __FUNCTION__));
 
+    // audit M-7: detach every device-allocation entry still referencing this
+    // device before it is freed; dxgkrnl normally closes allocations first,
+    // but an abnormal teardown ordering (DestroyDevice before CloseAllocation)
+    // would otherwise leave VioGpuDeviceAllocation entries whose m_pDevice
+    // points at freed memory.  Drain before touching m_AttachList/m_Process,
+    // because ~VioGpuDeviceAllocation uses both.
+    DrainDeviceAllocations();
+
     // The stamp table compares device pointers, so nothing may stay bound
     // to this one once its address can be reused.
     m_pAdapter->commander.FreeStamped(this);
+    while (!IsListEmpty(&m_AttachList))
+    {
+        LIST_ENTRY *e = RemoveHeadList(&m_AttachList);
+        CTX_ATTACH_ENTRY *entry = CONTAINING_RECORD(e, CTX_ATTACH_ENTRY, Entry);
+        ExFreePoolWithTag(entry, VIOGPUTAG);
+    }
     if (m_Process != NULL)
     {
         ObDereferenceObject(m_Process);
@@ -793,6 +811,16 @@ NTSTATUS VioGpuDevice::OpenAllocation(_In_ CONST DXGKARG_OPENALLOCATION *pOpenAl
             if (cookie != 0)
             {
                 allocation = m_pAdapter->CookieMapLookup(cookie);
+                if (allocation != NULL && allocation->GetCookie() != cookie)
+                {
+                    // audit H-1: never pair an open onto an allocation that
+                    // does not carry the cookie this open presented.
+                    DbgPrint(TRACE_LEVEL_ERROR,
+                             ("<---> %s cookie=%llx resolved alloc=%p whose cookie=%llx; rejecting\n",
+                              __FUNCTION__, cookie, allocation, allocation->GetCookie()));
+                    allocation->Release();
+                    allocation = NULL;
+                }
                 DbgPrint(TRACE_LEVEL_VERBOSE,
                          ("<---> %s hAllocation=%x cookie=%llx -> alloc=%p\n",
                           __FUNCTION__, openAllocationInfo->hAllocation, cookie, allocation));
@@ -810,7 +838,7 @@ NTSTATUS VioGpuDevice::OpenAllocation(_In_ CONST DXGKARG_OPENALLOCATION *pOpenAl
         // CreateBlob unrun, so RES_INFO reports the blob as not created.
         if (allocation == NULL)
         {
-            allocation = m_pAdapter->AllocationFromHandle(openAllocationInfo->hAllocation);
+            allocation = m_pAdapter->AllocationFromHandle(openAllocationInfo->hAllocation, GetProcess());
         }
         if (allocation == NULL && pOpenAllocation->Flags.Create)
         {
@@ -853,8 +881,12 @@ NTSTATUS VioGpuDevice::OpenAllocation(_In_ CONST DXGKARG_OPENALLOCATION *pOpenAl
             devAlloc->m_hKmtAllocation != openAllocationInfo->hAllocation)
         {
             devAlloc->m_hKmtAllocation = openAllocationInfo->hAllocation;
-            m_pAdapter->KmtMapInsert(openAllocationInfo->hAllocation, allocation);
+            m_pAdapter->KmtMapInsert(openAllocationInfo->hAllocation, allocation, GetProcess());
         }
+        // audit L-5: CookieMapLookup/AllocationFromHandle/PendingCreatePop now
+        // return a referenced allocation; release the lookup reference after
+        // the open (the device-allocation entry holds its own reference).
+        allocation->Release();
     }
 
     DbgPrint(TRACE_LEVEL_VERBOSE, ("<--- %s\n", __FUNCTION__));
@@ -866,6 +898,80 @@ CtrlQueue *VioGpuDevice::GetCtrlQueue()
     PAGED_CODE();
 
     return &m_pAdapter->ctrlQueue;
+}
+
+void VioGpuDevice::LinkDeviceAllocation(VioGpuDeviceAllocation *pDeviceAllocation)
+{
+    PAGED_CODE();
+    if (pDeviceAllocation == NULL)
+    {
+        return;
+    }
+    KIRQL irql;
+    KeAcquireSpinLock(&m_AllocLock, &irql);
+    if (!pDeviceAllocation->m_DeviceLinked)
+    {
+        pDeviceAllocation->m_DeviceEntry.Flink = NULL;
+        pDeviceAllocation->m_DeviceEntry.Blink = NULL;
+        InsertTailList(&m_AllocList, &pDeviceAllocation->m_DeviceEntry);
+        pDeviceAllocation->m_DeviceLinked = TRUE;
+    }
+    KeReleaseSpinLock(&m_AllocLock, irql);
+}
+
+void VioGpuDevice::UnlinkDeviceAllocation(VioGpuDeviceAllocation *pDeviceAllocation)
+{
+    PAGED_CODE();
+    if (pDeviceAllocation == NULL)
+    {
+        return;
+    }
+    KIRQL irql;
+    KeAcquireSpinLock(&m_AllocLock, &irql);
+    if (pDeviceAllocation->m_DeviceLinked)
+    {
+        RemoveEntryList(&pDeviceAllocation->m_DeviceEntry);
+        pDeviceAllocation->m_DeviceEntry.Flink = NULL;
+        pDeviceAllocation->m_DeviceEntry.Blink = NULL;
+        pDeviceAllocation->m_DeviceLinked = FALSE;
+    }
+    KeReleaseSpinLock(&m_AllocLock, irql);
+}
+
+void VioGpuDevice::DrainDeviceAllocations()
+{
+    PAGED_CODE();
+    // audit M-7: any entry still registered here survived its device: detach
+    // it from its allocation's m_DeviceAllocations (which drops the device
+    // pointer) before this device is freed.
+    for (;;)
+    {
+        VioGpuDeviceAllocation *pDeviceAllocation = NULL;
+        KIRQL irql;
+        KeAcquireSpinLock(&m_AllocLock, &irql);
+        if (!IsListEmpty(&m_AllocList))
+        {
+            LIST_ENTRY *e = RemoveHeadList(&m_AllocList);
+            pDeviceAllocation = CONTAINING_RECORD(e, VioGpuDeviceAllocation, m_DeviceEntry);
+            pDeviceAllocation->m_DeviceEntry.Flink = NULL;
+            pDeviceAllocation->m_DeviceEntry.Blink = NULL;
+            pDeviceAllocation->m_DeviceLinked = FALSE;
+        }
+        KeReleaseSpinLock(&m_AllocLock, irql);
+        if (pDeviceAllocation == NULL)
+        {
+            break;
+        }
+        VioGpuAllocation *pAllocation = pDeviceAllocation->GetAllocation();
+        DbgPrint(TRACE_LEVEL_WARNING,
+                 ("%s device=%p destroyed with live device-allocation entry %p (alloc=%p res_id=%u)\n",
+                  __FUNCTION__, this, pDeviceAllocation, pAllocation,
+                  pAllocation != NULL ? pAllocation->GetId() : 0));
+        if (pAllocation != NULL)
+        {
+            pAllocation->Close(pDeviceAllocation);
+        }
+    }
 }
 
 VioGpuDeviceAllocation::VioGpuDeviceAllocation(VioGpuDevice *device, VioGpuAllocation *allocation)
@@ -913,15 +1019,9 @@ VioGpuDeviceAllocation::VioGpuDeviceAllocation(VioGpuDevice *device, VioGpuAlloc
     {
         const BOOLEAN syncAttach = m_pAllocation->IsImport() || m_pAllocation->IsShared() ||
             (m_pAllocation->IsBlob() && (m_pAllocation->m_Blob.Options.blob_flags & VIOGPU_BLOB_FLAG_USE_SHAREABLE));
-        if (syncAttach)
-        {
-            m_pDevice->GetCtrlQueue()->CtxResourceSync(true, m_pDevice->m_Context.GetId(), m_pAllocation->GetId());
-        }
-        else
-        {
-            m_pDevice->GetCtrlQueue()->CtxResource(true, m_pDevice->m_Context.GetId(), m_pAllocation->GetId());
-        }
-        m_attached = true;
+        // audit L-8: only mark attached when the entry/command actually landed.
+        if (m_pDevice->AcquireContextAttach(m_pAllocation->GetId(), syncAttach))
+            m_attached = true;
     }
     m_AttachedToVirgl = false;
 }
@@ -929,6 +1029,13 @@ VioGpuDeviceAllocation::VioGpuDeviceAllocation(VioGpuDevice *device, VioGpuAlloc
 VioGpuDeviceAllocation::~VioGpuDeviceAllocation()
 {
     PAGED_CODE();
+
+    // audit M-7: detach from the owning device's back-list (no-op when
+    // DrainDeviceAllocations already did it).
+    if (m_pDevice != NULL)
+    {
+        m_pDevice->UnlinkDeviceAllocation(this);
+    }
 
     if (m_RefCount != 0 || m_pDevice == NULL || m_pAllocation == NULL)
     {
@@ -957,7 +1064,7 @@ VioGpuDeviceAllocation::~VioGpuDeviceAllocation()
 
     if (m_attached)
     {
-        m_pDevice->GetCtrlQueue()->CtxResource(false, m_pDevice->m_Context.GetId(), m_pAllocation->GetId());
+        m_pDevice->ReleaseContextAttach(m_pAllocation->GetId());
     }
 
     if (m_AttachedToVirgl)
@@ -978,6 +1085,104 @@ VioGpuDevice *VioGpuDeviceAllocation::GetDevice()
     PAGED_CODE();
 
     return m_pDevice;
+}
+
+BOOLEAN VioGpuDevice::AcquireContextAttach(UINT resId, BOOLEAN syncAttach)
+{
+    PAGED_CODE();
+    if (m_Context.IsEmpty() || resId == 0)
+    {
+        return FALSE;
+    }
+    KeWaitForSingleObject(&m_AttachLock, Executive, KernelMode, FALSE, NULL);
+    CTX_ATTACH_ENTRY *found = NULL;
+    for (LIST_ENTRY *e = m_AttachList.Flink; e != &m_AttachList; e = e->Flink)
+    {
+        CTX_ATTACH_ENTRY *it = CONTAINING_RECORD(e, CTX_ATTACH_ENTRY, Entry);
+        if (it->ResId == resId)
+        {
+            found = it;
+            break;
+        }
+    }
+    BOOLEAN ok = TRUE;
+    if (found != NULL)
+    {
+        found->RefCount++;
+        if (syncAttach && !found->Synced)
+        {
+            GetCtrlQueue()->CtxResourceSync(true, m_Context.GetId(), resId);
+            found->Synced = TRUE;
+        }
+    }
+    else
+    {
+        CTX_ATTACH_ENTRY *entry = (CTX_ATTACH_ENTRY *)ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(CTX_ATTACH_ENTRY), VIOGPUTAG);
+        if (entry != NULL)
+        {
+            entry->ResId = resId;
+            entry->RefCount = 1;
+            entry->Synced = syncAttach;
+            InsertTailList(&m_AttachList, &entry->Entry);
+        }
+        else
+        {
+            // audit L-8: OOM -- do not issue an unbalanced host attach.
+            ok = FALSE;
+        }
+        if (ok)
+        {
+            if (syncAttach)
+            {
+                GetCtrlQueue()->CtxResourceSync(true, m_Context.GetId(), resId);
+            }
+            else
+            {
+                GetCtrlQueue()->CtxResource(true, m_Context.GetId(), resId);
+            }
+        }
+    }
+    KeReleaseMutex(&m_AttachLock, FALSE);
+    return ok;
+}
+
+void VioGpuDevice::ReleaseContextAttach(UINT resId)
+{
+    PAGED_CODE();
+    if (m_Context.IsEmpty() || resId == 0)
+    {
+        return;
+    }
+    KeWaitForSingleObject(&m_AttachLock, Executive, KernelMode, FALSE, NULL);
+    CTX_ATTACH_ENTRY *found = NULL;
+    for (LIST_ENTRY *e = m_AttachList.Flink; e != &m_AttachList; e = e->Flink)
+    {
+        CTX_ATTACH_ENTRY *it = CONTAINING_RECORD(e, CTX_ATTACH_ENTRY, Entry);
+        if (it->ResId == resId)
+        {
+            found = it;
+            break;
+        }
+    }
+    if (found != NULL)
+    {
+        if (found->RefCount > 1)
+        {
+            found->RefCount--;
+        }
+        else
+        {
+            RemoveEntryList(&found->Entry);
+            ExFreePoolWithTag(found, VIOGPUTAG);
+            GetCtrlQueue()->CtxResource(false, m_Context.GetId(), resId);
+        }
+    }
+    else
+    {
+        // No attach entry: the paired attach never landed (OOM, audit L-8) or
+        // was already released.  Do not send a second, unbalanced detach.
+    }
+    KeReleaseMutex(&m_AttachLock, FALSE);
 }
 
 PAGED_CODE_SEG_END

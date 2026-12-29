@@ -68,10 +68,35 @@ class VioGpuDevice final : public HandleBase<"VIOGDEVI"_M, VioGpuDevice>
         return m_Process;
     }
 
+    // Refcounted per-device CTX_ATTACH_RESOURCE / CTX_DETACH_RESOURCE so
+    // multiple VioGpuDeviceAllocations aliasing the same host res_id on one
+    // device (e.g. owner + adopted/import handle) never detach early.
+    BOOLEAN AcquireContextAttach(UINT resId, BOOLEAN syncAttach);
+    void ReleaseContextAttach(UINT resId);
+
+    // audit M-7: back-list of every VioGpuDeviceAllocation that references
+    // this device, so the destructor can detach any entry that outlived the
+    // device instead of leaving it in an allocation's m_DeviceAllocations
+    // pointing at freed memory.
+    void LinkDeviceAllocation(VioGpuDeviceAllocation *pDeviceAllocation);
+    void UnlinkDeviceAllocation(VioGpuDeviceAllocation *pDeviceAllocation);
+    void DrainDeviceAllocations();
+
     VioGpuContext m_Context;
     VioGpuContext m_Virgl;
 
   protected:
+    struct CTX_ATTACH_ENTRY
+    {
+        LIST_ENTRY Entry;
+        UINT ResId;
+        ULONG RefCount;
+        BOOLEAN Synced;
+    };
+    KMUTEX m_AttachLock;
+    LIST_ENTRY m_AttachList;
+    KSPIN_LOCK m_AllocLock;
+    LIST_ENTRY m_AllocList;
     VioGpuAdapter *m_pAdapter;
     PEPROCESS m_Process = NULL;
 };
@@ -92,7 +117,7 @@ class VioGpuDeviceAllocation final : public HandleBase<"VIOGDEAL"_M, VioGpuDevic
 
     inline ULONG GetCtxId() const
     {
-        return m_pDevice->m_Context.GetId();
+        return m_pDevice != NULL ? m_pDevice->m_Context.GetId() : 0;
     }
 
     // D3DKMT handle this open was made under; keys the adapter's KMT map.
@@ -116,6 +141,10 @@ class VioGpuDeviceAllocation final : public HandleBase<"VIOGDEAL"_M, VioGpuDevic
     }
 
     bool m_AttachedToVirgl;
+    // audit M-7: link in the owning device's back-list (guarded by the
+    // device's m_AllocLock) so ~VioGpuDevice can detach a surviving entry.
+    LIST_ENTRY m_DeviceEntry;
+    BOOLEAN m_DeviceLinked = FALSE;
   private:
     VioGpuAllocation *m_pAllocation;
     VioGpuDevice *m_pDevice;

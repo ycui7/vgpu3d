@@ -1,8 +1,16 @@
 diff --git a/src/virtio/neptune/triton/triton.h b/src/virtio/neptune/triton/triton.h
-index 97e8402..8012b13 100644
+index 97e8402..3e6a536 100644
 --- a/src/virtio/neptune/triton/triton.h
 +++ b/src/virtio/neptune/triton/triton.h
-@@ -247,7 +247,13 @@ typedef struct TRITON_DEVICE {
+@@ -38,6 +38,7 @@
+ #include <dxgiddi.h>
+ 
+ #include "tritonKm.h"
++#include "triton_log.h"
+ 
+ #ifdef __cplusplus
+ extern "C" {
+@@ -247,7 +248,13 @@ typedef struct TRITON_DEVICE {
   * in dxvk_shared_resource.h): with MISC_SHARED, forces the dmabuf export to
   * DRM_FORMAT_MOD_LINEAR so scanout consumers without modifier plumbing can
   * import it.  Value is ABI with the host dxvk build. */
@@ -16,7 +24,46 @@ index 97e8402..8012b13 100644
  
  /* Defines a CalcPrivate*Size DDI whose private object has a fixed size. */
  #define TR_CALC_PRIVATE_SIZE(name, type, ...)                          \
-@@ -342,6 +348,26 @@ typedef struct TRITON_RESOURCE {
+@@ -257,20 +264,35 @@ typedef struct TRITON_DEVICE {
+         return sizeof(type);                                            \
+     }
+ 
+-static inline void tritonSetError(PTRITON_DEVICE pD, HRESULT hr)
++static inline void tritonSetErrorAt_(PTRITON_DEVICE pD, HRESULT hr, const char *file, int line)
+ {
++    char _tb[256];
++    const char *b = strrchr(file, '/');
++    if (!b) b = strrchr(file, '\\');
++    b = b ? b + 1 : file;
++    _snprintf_s(_tb, sizeof(_tb), _TRUNCATE, "Triton: setError %s:%d hr=0x%08x\n", b, line, (unsigned)hr);
++    triton_log_raw(_tb);
+     if (pD && pD->pUMCallbacks && pD->pUMCallbacks->pfnSetErrorCb)
+         pD->pUMCallbacks->pfnSetErrorCb(pD->hRTCoreLayer, hr);
+ }
++#define tritonSetError(pD, hr) tritonSetErrorAt_((pD), (hr), __FILE__, __LINE__)
+ 
+ /* Create and Open DDIs may report only E_OUTOFMEMORY or
+  * D3DDDIERR_DEVICEREMOVED; the runtime treats any other code as a driver bug
+  * and removes the device.  E_OUTOFMEMORY is what the app's create then
+  * returns.  The runtime does not call the matching Destroy after either. */
+-static inline void tritonSetCreateError(PTRITON_DEVICE pD, HRESULT hr)
++static inline void tritonSetCreateErrorAt_(PTRITON_DEVICE pD, HRESULT hr, const char *file, int line)
+ {
+-    tritonSetError(pD, hr == D3DDDIERR_DEVICEREMOVED ? hr : E_OUTOFMEMORY);
++    HRESULT eh = D3DDDIERR_DEVICEREMOVED;
++    char _tb[256];
++    const char *b = strrchr(file, '/');
++    if (!b) b = strrchr(file, '\\');
++    b = b ? b + 1 : file;
++    _snprintf_s(_tb, sizeof(_tb), _TRUNCATE, "Triton: setCreateError %s:%d in=0x%08x out=0x%08x\n", b, line, (unsigned)hr, (unsigned)eh);
++    triton_log_raw(_tb);
++    tritonSetErrorAt_(pD, eh, file, line);
+ }
++#define tritonSetCreateError(pD, hr) tritonSetCreateErrorAt_((pD), (hr), __FILE__, __LINE__)
+ 
+ /* Map the DDI's D3DWDDM2_0DDI_CONTEXTTYPE_FLAG bit flag to the sequential
+  * D3D11_CONTEXT_TYPE enum (they diverge at COPY/VIDEO). Defined in
+@@ -342,6 +364,26 @@ typedef struct TRITON_RESOURCE {
  
      /* Head of the intrusive list of live views wrapping this resource. */
      TRITON_VIEWLINK       *pViewList;
@@ -43,6 +90,17 @@ index 97e8402..8012b13 100644
  } TRITON_RESOURCE, *PTRITON_RESOURCE;
  
  /* Views keep the host desc they were created with, so recreating them after
+@@ -494,6 +536,10 @@ void tritonUpdateTirPixelShader(PTRITON_DEVICE pD);
+ /* Fill r's present companion, if any (tritonResource.c). */
+ void tritonResourceSyncPresentCompanion(PTRITON_DEVICE pD, PTRITON_RESOURCE r);
+ 
++/* Retry / flush deferred pfnDeallocateCb failures (audit M-6, tritonResource.c). */
++void tritonResourceRetryDealloc(void);
++void tritonResourceFlushDealloc(PTRITON_DEVICE pD);
++
+ #ifdef __cplusplus
+ } /* extern "C" */
+ #endif
 diff --git a/src/virtio/neptune/triton/triton12.h b/src/virtio/neptune/triton/triton12.h
 index e308108..53a995f 100644
 --- a/src/virtio/neptune/triton/triton12.h
@@ -103,7 +161,7 @@ index e308108..53a995f 100644
   * hands to pfnFillDDITable. */
  void triton12InstallDescriptorFuncs(D3D12DDI_DEVICE_FUNCS_CORE_0022 *t);
 diff --git a/src/virtio/neptune/triton/tritonDDI.c b/src/virtio/neptune/triton/tritonDDI.c
-index f012201..582dd86 100644
+index f012201..6f61b42 100644
 --- a/src/virtio/neptune/triton/tritonDDI.c
 +++ b/src/virtio/neptune/triton/tritonDDI.c
 @@ -638,6 +638,9 @@ static void tritonFillWDDM2_2DeviceFuncs(D3DWDDM2_2DDI_DEVICEFUNCS *p)
@@ -116,10 +174,14 @@ index f012201..582dd86 100644
  static void APIENTRY tritonDestroyDevice(D3D10DDI_HDEVICE hDevice)
  {
      PTRITON_DEVICE p = (PTRITON_DEVICE)(hDevice.pDrvPrivate);
-@@ -682,6 +685,10 @@ static void APIENTRY tritonDestroyDevice(D3D10DDI_HDEVICE hDevice)
+@@ -682,6 +685,14 @@ static void APIENTRY tritonDestroyDevice(D3D10DDI_HDEVICE hDevice)
          }
      }
  
++    /* audit M-6: make one last attempt to free allocations deferred by busy
++     * presents before the device goes away. */
++    tritonResourceFlushDealloc(p);
++
 +#ifdef VGPU_DXVK_INPROC
 +    /* stop the framebuffer present worker before its device goes away */
 +    vgpuFbDeviceDestroy(p);
@@ -296,7 +358,7 @@ index 537df8d..480106a 100644
          vd.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
          vd.Buffer.FirstElement = pArgs->Buffer.FirstElement;
 diff --git a/src/virtio/neptune/triton/tritonDxgi.c b/src/virtio/neptune/triton/tritonDxgi.c
-index 43541ff..24ecc11 100644
+index 43541ff..dbb2d34 100644
 --- a/src/virtio/neptune/triton/tritonDxgi.c
 +++ b/src/virtio/neptune/triton/tritonDxgi.c
 @@ -22,6 +22,15 @@
@@ -331,7 +393,47 @@ index 43541ff..24ecc11 100644
  /* Pop a reusable auto-reset event for one GPU-done wait (caller holds
   * presentLock).  Every concurrent waiter takes its own event, for the reason
   * given with the pool in triton.h.  The KMD signals it (via npt_event's
-@@ -616,12 +634,71 @@ tritonDxgiPresent(DXGI_DDI_ARG_PRESENT *pArgs)
+@@ -213,7 +231,10 @@ triton_pt_account(double sig, double arm, double wait, BOOL already)
+  *   pPrimaryDesc).  The consumer is dwm.exe sampling a shared texture from
+  *   another process; the frame-ready signal is pfnPresentCb itself and no
+  *   scanout-side gate can order that handoff, so the producer must not
+- *   report the frame until the GPU finished it.
++ *   report the frame until the GPU finished it.  Scanout primaries take
++ *   the same wait under blob scanout: there the primary IS the shared
++ *   surface the RDP indirect display driver reads, and the KMD flip gate
++ *   only orders the host scanout / flip retirement, not that read.
+  *
+  * arm=FALSE              presentation blts: the pixels travel in the DMA
+  *   buffer's transfer commands, not in a fenced GPU render.
+@@ -413,6 +434,18 @@ tritonPresentFlushAndGate(PTRITON_DEVICE pD, BOOL arm, BOOL wait)
+    /* Whether a SetEventOnCompletion registration is still outstanding on
+     * hEvt.  Only a wait that actually consumed the signal clears it. */
+    BOOL regOutstanding = TRUE;
++   /* Fast present-fence spin: GetCompletedValue reads the shared monitored-
++    * fence slot directly, while a wake on hEvt crosses the host ring and the
++    * DPC.  A frame that finishes within ~1.5 ms (the common case for a
++    * composited DWM frame) is caught by polling here instead of sleeping on
++    * the event and paying the wake-up latency; anything slower falls back to
++    * the event wait below. */
++   {
++      const double spinEnd = triton_pt_qpc_us() + 1500.0;
++      while (ID3D11Fence_GetCompletedValue(pFence) < v &&
++             triton_pt_qpc_us() < spinEnd)
++         YieldProcessor();
++   }
+    while (ID3D11Fence_GetCompletedValue(pFence) < v) {
+       const ULONGLONG now = GetTickCount64();
+       if (now >= deadline) {
+@@ -589,6 +622,8 @@ tritonDxgiPresent(DXGI_DDI_ARG_PRESENT *pArgs)
+    PTRITON_RESOURCE dst = (PTRITON_RESOURCE)(uintptr_t)pArgs->hDstResource;
+ 
+    if (!pD || !src) return E_INVALIDARG;
++   /* Retry any resource deallocation deferred by a busy present (audit M-6). */
++   tritonResourceRetryDealloc();
+    /* Pin the device for the whole present (see presentInFlight in triton.h). */
+    InterlockedIncrement(&pD->presentInFlight);
+    /* Windowed flip-model devices never created a primary, so the kernel
+@@ -616,12 +651,71 @@ tritonDxgiPresent(DXGI_DDI_ARG_PRESENT *pArgs)
      * submits), composited surfaces block until the GPU finishes (DWM's
      * sampling cannot be ordered any other way).  See
      * tritonPresentFlushAndGate. */
@@ -371,7 +473,7 @@ index 43541ff..24ecc11 100644
 +      if (src->IsPresentable)
 +         vgpuFbFrameBegin(pD); /* compositor frame: its GPU work is submitted by the flush below */
 +#endif
-+      tritonPresentFlushAndGate(pD, TRUE /* arm */, !src->IsPresentable /* wait */);
++      tritonPresentFlushAndGate(pD, TRUE /* arm */, !src->IsPresentable || vgpuBlobScanout() /* wait: RDP reads the primary */);
 +   }
 +#ifdef VGPU_DXVK_INPROC
 +   QueryPerformanceCounter(&vgpuT1);
@@ -405,7 +507,7 @@ index 43541ff..24ecc11 100644
  
     /* DXGIDDICB_PRESENT (MSDN):
      *   hSrcAllocation  the rendered back buffer to present (a flip-primary
-@@ -631,11 +708,24 @@ tritonDxgiPresent(DXGI_DDI_ARG_PRESENT *pArgs)
+@@ -631,11 +725,24 @@ tritonDxgiPresent(DXGI_DDI_ARG_PRESENT *pArgs)
      *   pDXGIContext    runtime cookie threaded through unchanged. */
     DXGIDDICB_PRESENT cb;
     memset(&cb, 0, sizeof(cb));
@@ -431,7 +533,16 @@ index 43541ff..24ecc11 100644
     InterlockedDecrement(&pD->presentInFlight);
     return hr;
  }
-@@ -1333,20 +1423,92 @@ tritonDxgiPresent1(DXGI_DDI_ARG_PRESENT1 *pArgs)
+@@ -1317,6 +1424,8 @@ tritonDxgiPresent1(DXGI_DDI_ARG_PRESENT1 *pArgs)
+       (PTRITON_RESOURCE)(uintptr_t)pArgs->phSurfacesToPresent[0].hSurface;
+    PTRITON_RESOURCE dst = (PTRITON_RESOURCE)(uintptr_t)pArgs->hDstResource;
+    if (!src) return E_INVALIDARG;
++   /* Retry any resource deallocation deferred by a busy present (audit M-6). */
++   tritonResourceRetryDealloc();
+    InterlockedIncrement(&pD->presentInFlight);   /* see tritonDxgiPresent */
+    if (!pD->hKMContext)
+       tritonPresentEnsureKernelContext(pD);
+@@ -1333,20 +1442,92 @@ tritonDxgiPresent1(DXGI_DDI_ARG_PRESENT1 *pArgs)
      * the shared dmabuf.  Arm always -- the KMD's flip gate is keyed on the
      * token the arm submits; wait only for composited (non-primary)
      * surfaces. */
@@ -471,7 +582,7 @@ index 43541ff..24ecc11 100644
 +      if (src->IsPresentable)
 +         vgpuFbFrameBegin(pD); /* compositor frame: its GPU work is submitted by the flush below */
 +#endif
-+      tritonPresentFlushAndGate(pD, TRUE /* arm */, !src->IsPresentable /* wait */);
++      tritonPresentFlushAndGate(pD, TRUE /* arm */, !src->IsPresentable || vgpuBlobScanout() /* wait: RDP reads the primary */);
 +   }
 +#ifdef VGPU_DXVK_INPROC
 +   QueryPerformanceCounter(&vgpuT1);
@@ -1354,7 +1465,7 @@ index c658197..6516fb5 100644
  
  static void APIENTRY
 diff --git a/src/virtio/neptune/triton/tritonResource.c b/src/virtio/neptune/triton/tritonResource.c
-index 4ee6e3b..c11cfa5 100644
+index 4ee6e3b..0b07f8a 100644
 --- a/src/virtio/neptune/triton/tritonResource.c
 +++ b/src/virtio/neptune/triton/tritonResource.c
 @@ -15,6 +15,11 @@
@@ -1443,7 +1554,125 @@ index 4ee6e3b..c11cfa5 100644
          return;
      }
  
-@@ -522,6 +575,9 @@ tritonDestroyResource(D3D10DDI_HDEVICE hDevice, D3D10DDI_HRESOURCE hResource)
+@@ -343,8 +396,11 @@ tritonCreateResource(D3D10DDI_HDEVICE hDevice,
+         /* A back buffer that reaches here only for BIND_PRESENT never asked
+          * for MISC_SHARED, so its host storage would not be exportable and
+          * the export below would fail; force it on as the primary path
+-         * above does. */
+-        misc |= D3D11_RESOURCE_MISC_SHARED;
++         * above does, stripping SHARED_KEYEDMUTEX / SHARED_NTHANDLE so DXVK
++         * accepts the KMT-shared texture cleanly. */
++        misc = (misc & ~(UINT)(D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX |
++                               D3D11_RESOURCE_MISC_SHARED_NTHANDLE)) |
++               D3D11_RESOURCE_MISC_SHARED;
+     }
+ 
+     BOOL initOom;
+@@ -502,6 +558,94 @@ tritonResourceSyncPresentCompanion(PTRITON_DEVICE pD, PTRITON_RESOURCE r)
+                                                    NULL);
+ }
+ 
++/* audit M-6: pfnDeallocateCb can fail while a present still references the
++ * allocation (busy) or the device is transiently lost.  Keep the handles on a
++ * retired list and retry on the next present / resource destroy instead of
++ * zeroing the handle and leaking the allocation until process exit. */
++typedef struct TRITON_PENDING_DEALLOC {
++    PTRITON_DEVICE pD;
++    D3DKMT_HANDLE  hAlloc;
++    HANDLE         hRes;
++} TRITON_PENDING_DEALLOC;
++#define TRITON_PENDING_DEALLOC_MAX 256
++static SRWLOCK g_dealloc_lock = SRWLOCK_INIT;
++static TRITON_PENDING_DEALLOC g_dealloc[TRITON_PENDING_DEALLOC_MAX];
++static UINT g_dealloc_count;
++
++static BOOL
++tritonDeallocOnce(PTRITON_DEVICE pD, D3DKMT_HANDLE hAlloc, HANDLE hRes)
++{
++    if (!pD || !pD->KTCallbacks.pfnDeallocateCb)
++        return FALSE;
++    D3DDDICB_DEALLOCATE da;
++    memset(&da, 0, sizeof(da));
++    if (hRes)
++        da.hResource = hRes;
++    else {
++        da.NumAllocations = 1;
++        da.HandleList = &hAlloc;
++    }
++    return SUCCEEDED(pD->KTCallbacks.pfnDeallocateCb(pD->hRTDevice.handle, &da));
++}
++
++static void
++tritonParkDealloc(PTRITON_DEVICE pD, D3DKMT_HANDLE hAlloc, HANDLE hRes)
++{
++    AcquireSRWLockExclusive(&g_dealloc_lock);
++    if (g_dealloc_count < TRITON_PENDING_DEALLOC_MAX) {
++        g_dealloc[g_dealloc_count].pD     = pD;
++        g_dealloc[g_dealloc_count].hAlloc = hAlloc;
++        g_dealloc[g_dealloc_count].hRes   = hRes;
++        g_dealloc_count++;
++    } else {
++        static LONG full;
++        if (InterlockedIncrement(&full) <= 3)
++            TR_LOG("vgpu: dealloc retire list full; alloc=0x%x leaked", hAlloc);
++    }
++    ReleaseSRWLockExclusive(&g_dealloc_lock);
++}
++
++void
++tritonResourceRetryDealloc(void)
++{
++    TRITON_PENDING_DEALLOC local[TRITON_PENDING_DEALLOC_MAX];
++    UINT n = 0;
++    AcquireSRWLockExclusive(&g_dealloc_lock);
++    n = g_dealloc_count;
++    if (n > 0) {
++        memcpy(local, g_dealloc, n * sizeof(local[0]));
++        g_dealloc_count = 0;
++    }
++    ReleaseSRWLockExclusive(&g_dealloc_lock);
++    for (UINT i = 0; i < n; i++) {
++        if (!tritonDeallocOnce(local[i].pD, local[i].hAlloc, local[i].hRes))
++            tritonParkDealloc(local[i].pD, local[i].hAlloc, local[i].hRes);
++    }
++}
++
++void
++tritonResourceFlushDealloc(PTRITON_DEVICE pD)
++{
++    TRITON_PENDING_DEALLOC local[TRITON_PENDING_DEALLOC_MAX];
++    UINT n = 0;
++    AcquireSRWLockExclusive(&g_dealloc_lock);
++    n = g_dealloc_count;
++    if (n > 0) {
++        memcpy(local, g_dealloc, n * sizeof(local[0]));
++        g_dealloc_count = 0;
++    }
++    ReleaseSRWLockExclusive(&g_dealloc_lock);
++    for (UINT i = 0; i < n; i++) {
++        if (local[i].pD == pD) {
++            if (!tritonDeallocOnce(pD, local[i].hAlloc, local[i].hRes))
++                TR_LOG("vgpu: deferred dealloc still failing at device destroy (alloc=0x%x)",
++                       local[i].hAlloc);
++        } else {
++            tritonParkDealloc(local[i].pD, local[i].hAlloc, local[i].hRes);
++        }
++    }
++}
++
+ void APIENTRY
+ tritonDestroyResource(D3D10DDI_HDEVICE hDevice, D3D10DDI_HRESOURCE hResource)
+ {
+@@ -509,6 +653,8 @@ tritonDestroyResource(D3D10DDI_HDEVICE hDevice, D3D10DDI_HRESOURCE hResource)
+     if (!r) return;
+     PTRITON_DEVICE pD = (PTRITON_DEVICE)(hDevice.pDrvPrivate);
+ 
++    tritonResourceRetryDealloc();
++
+     /* Consumer: drop the transport-context attach rig before the host
+      * texture; the imported texture keeps the dmabuf alive on its own. */
+     if ((r->hImportAlloc || r->hImportResKmt) && pD && pD->pDev1) {
+@@ -522,6 +668,9 @@ tritonDestroyResource(D3D10DDI_HDEVICE hDevice, D3D10DDI_HRESOURCE hResource)
          ID3D11Resource_Release(r->pResource);
          r->pResource = NULL;
      }
@@ -1453,6 +1682,23 @@ index 4ee6e3b..c11cfa5 100644
      if (r->pPresentCompanion) {
          ID3D11Resource_Release(r->pPresentCompanion);
          r->pPresentCompanion = NULL;
+@@ -544,9 +693,14 @@ tritonDestroyResource(D3D10DDI_HDEVICE hDevice, D3D10DDI_HRESOURCE hResource)
+             da.HandleList     = &r->hKMAllocation;
+         }
+         HRESULT hr = pD->KTCallbacks.pfnDeallocateCb(pD->hRTDevice.handle, &da);
+-        if (FAILED(hr))
+-            TR_LOG("dealloc: pfnDeallocateCb(alloc=0x%x) failed 0x%08lx",
++        if (FAILED(hr)) {
++            // audit M-6: keep the handle on the retire list for a retry
++            // instead of dropping it (the allocation stays committed until
++            // process exit and its KMD window/VA stay).
++            TR_LOG("dealloc: pfnDeallocateCb(alloc=0x%x) failed 0x%08lx; deferring",
+                    r->hKMAllocation, (unsigned long)hr);
++            tritonParkDealloc(pD, r->hKMAllocation, r->hKMAllocResource);
++        }
+         r->hKMAllocation = 0;
+         r->hKMAllocResource = NULL;
+     }
 diff --git a/src/virtio/neptune/triton/tritonResource12.c b/src/virtio/neptune/triton/tritonResource12.c
 index 7560f0f..94bd1d6 100644
 --- a/src/virtio/neptune/triton/tritonResource12.c
@@ -1736,7 +1982,7 @@ index 5421408..df3903c 100644
  
     cmd->base.vk.state = MESA_VK_COMMAND_BUFFER_STATE_EXECUTABLE;
 diff --git a/src/virtio/vulkan/vn_common.c b/src/virtio/vulkan/vn_common.c
-index d34f523..e949626 100644
+index d34f523..0089072 100644
 --- a/src/virtio/vulkan/vn_common.c
 +++ b/src/virtio/vulkan/vn_common.c
 @@ -11,6 +11,9 @@
@@ -1759,7 +2005,7 @@ index d34f523..e949626 100644
        vn_ring_unset_status_bits(ring, VK_RING_STATUS_ALIVE_BIT_MESA);
  
     return (struct vn_relax_state){
-@@ -246,7 +250,38 @@ vn_relax_init(struct vn_instance *instance, enum vn_relax_reason reason)
+@@ -246,7 +250,68 @@ vn_relax_init(struct vn_instance *instance, enum vn_relax_reason reason)
     };
  }
  
@@ -1794,12 +2040,57 @@ index d34f523..e949626 100644
 +#define vn_relax_sleep_us(us) os_time_sleep(us)
 +#endif
 +
++#ifdef _WIN32
++/* vgpu: QPC-bounded adaptive spin.  The high-resolution waitable timer has a
++ * ~500 us floor on Windows, so a fence that retires in tens of microseconds
++ * still costs a timer quantum if the wait loop goes straight to sleep.  Keep
++ * returning to the caller (to re-poll the fence) for up to 300 us with
++ * YieldProcessor() and periodic SwitchToThread() before falling back to the
++ * timer sleep. */
++#define VN_RELAX_SPIN_US 300
++
++static inline uint64_t
++vn_relax_qpc_now(void)
++{
++   LARGE_INTEGER counter;
++   QueryPerformanceCounter(&counter);
++   return (uint64_t)counter.QuadPart;
++}
++
++static inline uint64_t
++vn_relax_qpc_ticks_for_us(uint32_t us)
++{
++   static LONGLONG freq;
++   if (!freq) {
++      LARGE_INTEGER f;
++      QueryPerformanceFrequency(&f);
++      freq = f.QuadPart > 0 ? f.QuadPart : 1;
++   }
++   return (uint64_t)((unsigned __int128)freq * us / 1000000);
++}
++#endif
++
 +/* Returns false when the device is lost; the caller stops waiting. */
 +bool
  vn_relax(struct vn_relax_state *state)
  {
     const uint32_t base_sleep_us = state->profile.base_sleep_us;
-@@ -258,14 +293,27 @@ vn_relax(struct vn_relax_state *state)
+@@ -254,18 +319,42 @@ vn_relax(struct vn_relax_state *state)
+    const uint32_t warn_order = state->profile.warn_order;
+    const uint32_t abort_order = state->profile.abort_order;
+ 
++#ifdef _WIN32
++   if (state->spin_deadline) {
++      if (vn_relax_qpc_now() < state->spin_deadline) {
++         YieldProcessor();
++         if ((state->spin_polls++ & 63) == 0)
++            SwitchToThread();
++         return true;
++      }
++   }
++#endif
++
+    uint32_t *iter = &state->iter;
     (*iter)++;
     if (*iter < (1 << busy_wait_order)) {
        thrd_yield();
@@ -1828,9 +2119,21 @@ index d34f523..e949626 100644
        struct vn_ring *ring = instance->ring.ring;
        const uint32_t status = vn_ring_load_status(ring);
        if (status & VK_RING_STATUS_FATAL_BIT_MESA) {
-@@ -291,7 +339,8 @@ vn_relax(struct vn_relax_state *state)
+@@ -290,8 +379,20 @@ vn_relax(struct vn_relax_state *state)
+       }
     }
  
++#ifdef _WIN32
++   /* First time past the initial yields: start the QPC-bounded spin and
++    * let the caller poll again immediately instead of sleeping. */
++   if (!state->spin_deadline) {
++      state->spin_deadline =
++         vn_relax_qpc_now() + vn_relax_qpc_ticks_for_us(VN_RELAX_SPIN_US);
++      YieldProcessor();
++      return true;
++   }
++#endif
++
     const uint32_t shift = util_last_bit(*iter) - busy_wait_order - 1;
 -   os_time_sleep(base_sleep_us << shift);
 +   vn_relax_sleep_us(base_sleep_us << shift);
@@ -1839,7 +2142,7 @@ index d34f523..e949626 100644
  
  struct vn_ring *
 diff --git a/src/virtio/vulkan/vn_common.h b/src/virtio/vulkan/vn_common.h
-index 7566a9f..9a06d92 100644
+index 7566a9f..6a77c14 100644
 --- a/src/virtio/vulkan/vn_common.h
 +++ b/src/virtio/vulkan/vn_common.h
 @@ -50,7 +50,9 @@
@@ -1852,7 +2155,19 @@ index 7566a9f..9a06d92 100644
  #else
  #include <sys/syscall.h>
  
-@@ -427,7 +429,7 @@ vn_watchdog_fini(struct vn_watchdog *watchdog)
+@@ -274,6 +276,11 @@ struct vn_relax_state {
+    uint32_t iter;
+    const struct vn_relax_profile profile;
+    const char *reason_str;
++#ifdef _WIN32
++   /* vgpu: QPC deadline (ticks) for the adaptive spin before sleeping. */
++   uint64_t spin_deadline;
++   uint64_t spin_polls;
++#endif
+ };
+ 
+ /* TLS ring
+@@ -427,7 +434,7 @@ vn_watchdog_fini(struct vn_watchdog *watchdog)
  struct vn_relax_state
  vn_relax_init(struct vn_instance *instance, enum vn_relax_reason reason);
  
@@ -1861,6 +2176,24 @@ index 7566a9f..9a06d92 100644
  vn_relax(struct vn_relax_state *state);
  
  void
+diff --git a/src/virtio/vulkan/vn_cs.h b/src/virtio/vulkan/vn_cs.h
+index 36c63d2..a9ca9fb 100644
+--- a/src/virtio/vulkan/vn_cs.h
++++ b/src/virtio/vulkan/vn_cs.h
+@@ -166,6 +166,13 @@ vn_cs_encoder_reserve_internal(struct vn_cs_encoder *enc, size_t size);
+ static inline bool
+ vn_cs_encoder_reserve(struct vn_cs_encoder *enc, size_t size)
+ {
++   /* vgpu: once a reserve failed (e.g. the shmem create hit a removed WDDM
++    * device) the encoder is fatal and its buffers are inconsistent; refusing
++    * further reserves keeps callers from writing past the committed part,
++    * which made vn_cs_encoder_commit_buffer abort (vn_cs.c:103). */
++   if (unlikely(enc->fatal_error))
++      return false;
++
+    if (unlikely(size > enc->end - enc->cur)) {
+       if (!vn_cs_encoder_reserve_internal(enc, size)) {
+          vn_cs_encoder_set_fatal(enc);
 diff --git a/src/virtio/vulkan/vn_device.c b/src/virtio/vulkan/vn_device.c
 index acf5d10..d091f1d 100644
 --- a/src/virtio/vulkan/vn_device.c
@@ -1876,10 +2209,32 @@ index acf5d10..d091f1d 100644
  
  out_feedback_cmd_pools_fini:
 diff --git a/src/virtio/vulkan/vn_device_memory.c b/src/virtio/vulkan/vn_device_memory.c
-index 4386d62..4623345 100644
+index 4386d62..43db7f6 100644
 --- a/src/virtio/vulkan/vn_device_memory.c
 +++ b/src/virtio/vulkan/vn_device_memory.c
-@@ -372,6 +372,27 @@ vn_device_memory_alloc(struct vn_device *dev,
+@@ -136,8 +136,11 @@ vn_device_memory_import_handle(struct vn_device *dev,
+    VkResult result = vn_renderer_bo_create_from_handle(
+       dev->renderer, is_dedicated ? alloc_info->allocationSize : 0,
+       mem->base.id, is_kmt, handle, mem_type->propertyFlags, alloc_info, &bo);
+-   if (result != VK_SUCCESS)
++   if (result != VK_SUCCESS) {
++      vn_log(dev->instance, "vgpu: import_handle bo_create_from_handle failed %d (kmt=%d h=0x%llx)",
++             (int)result, (int)is_kmt, (unsigned long long)(uintptr_t)handle);
+       return result;
++   }
+ 
+    vn_ring_roundtrip(dev->primary_ring);
+ 
+@@ -154,6 +157,8 @@ vn_device_memory_import_handle(struct vn_device *dev,
+    };
+    result = vn_device_memory_alloc_simple(dev, mem, &memory_allocate_info);
+    if (result != VK_SUCCESS) {
++      vn_log(dev->instance, "vgpu: import_handle alloc_simple failed %d (res_id=%u size=%llu)",
++             (int)result, bo->res_id, (unsigned long long)alloc_info->allocationSize);
+       vn_renderer_bo_unref(dev->renderer, bo);
+       return result;
+    }
+@@ -372,6 +377,27 @@ vn_device_memory_alloc(struct vn_device *dev,
     const bool has_guest_vram = dev->renderer->info.has_guest_vram;
     const bool host_visible =
        mem_type->propertyFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT;
@@ -1907,7 +2262,7 @@ index 4386d62..4623345 100644
     const bool export_alloc = mem_vk->export_handle_types;
  
     const VkExternalMemoryHandleTypeFlagBits renderer_handle_type =
-@@ -663,7 +684,16 @@ vn_GetMemoryWin32HandleKHR(VkDevice device,
+@@ -663,7 +689,16 @@ vn_GetMemoryWin32HandleKHR(VkDevice device,
     assert(pGetWin32HandleInfo->handleType &
            (VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_BIT |
             VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_KMT_BIT));
@@ -3077,8 +3432,69 @@ index dbee43f..ed0a88f 100644
  static inline void
  vn_renderer_destroy(struct vn_renderer *renderer,
                      const VkAllocationCallbacks *alloc)
+diff --git a/src/virtio/vulkan/vn_renderer_internal.c b/src/virtio/vulkan/vn_renderer_internal.c
+index 5e29b19..b7814df 100644
+--- a/src/virtio/vulkan/vn_renderer_internal.c
++++ b/src/virtio/vulkan/vn_renderer_internal.c
+@@ -98,9 +98,21 @@ choose_bucket(struct vn_renderer_shmem_cache *cache,
+    return &cache->buckets[idx];
+ }
+ 
++static void
++vn_renderer_shmem_cache_destroy_list(struct vn_renderer_shmem_cache *cache,
++                                     struct list_head *list)
++{
++   while (!list_is_empty(list)) {
++      struct vn_renderer_shmem *shmem = list_first_entry(
++         list, struct vn_renderer_shmem, cache_head);
++      list_del(&shmem->cache_head);
++      cache->destroy_func(cache->renderer, shmem);
++   }
++}
++
+ static void
+ vn_renderer_shmem_cache_remove_expired_locked(
+-   struct vn_renderer_shmem_cache *cache, int64_t now)
++   struct vn_renderer_shmem_cache *cache, int64_t now, struct list_head *expired)
+ {
+    uint32_t bucket_mask = cache->bucket_mask;
+    while (bucket_mask) {
+@@ -118,8 +130,10 @@ vn_renderer_shmem_cache_remove_expired_locked(
+              now - shmem->cache_timestamp < VN_RENDERER_SHMEM_CACHE_EXPIRACY)
+             break;
+ 
++         /* audit L-2: the KMD destroy (ioctl/escape) runs outside the cache
++          * mutex; move the entry onto the caller's expired list instead. */
+          list_del(&shmem->cache_head);
+-         cache->destroy_func(cache->renderer, shmem);
++         list_addtail(&shmem->cache_head, expired);
+       }
+    }
+ }
+@@ -139,15 +153,20 @@ vn_renderer_shmem_cache_add(struct vn_renderer_shmem_cache *cache,
+    const int64_t now = os_time_get();
+    shmem->cache_timestamp = now;
+ 
++   struct list_head expired;
++   list_inithead(&expired);
++
+    simple_mtx_lock(&cache->mutex);
+ 
+-   vn_renderer_shmem_cache_remove_expired_locked(cache, now);
++   vn_renderer_shmem_cache_remove_expired_locked(cache, now, &expired);
+ 
+    list_addtail(&shmem->cache_head, &bucket->shmems);
+    cache->bucket_mask |= 1 << idx;
+ 
+    simple_mtx_unlock(&cache->mutex);
+ 
++   vn_renderer_shmem_cache_destroy_list(cache, &expired);
++
+    return true;
+ }
+ 
 diff --git a/src/virtio/vulkan/vn_renderer_virtgpu_win32.c b/src/virtio/vulkan/vn_renderer_virtgpu_win32.c
-index 0acb349..0628741 100644
+index 0acb349..5a54441 100644
 --- a/src/virtio/vulkan/vn_renderer_virtgpu_win32.c
 +++ b/src/virtio/vulkan/vn_renderer_virtgpu_win32.c
 @@ -1,13 +1,16 @@
@@ -3159,7 +3575,7 @@ index 0acb349..0628741 100644
        } cb;
     } d3dkmt;
  
-@@ -112,6 +146,15 @@ struct virtgpu {
+@@ -112,6 +146,19 @@ struct virtgpu {
  
        D3DDDI_PATCHLOCATIONLIST *patch_list;
        size_t patch_size;
@@ -3170,12 +3586,16 @@ index 0acb349..0628741 100644
 +       * events are signalled through a monitored fence. */
 +      bool virt;
 +      D3DKMT_HANDLE drain_fence;
++      /* vgpu: read-only CPU mapping of the monitored fence value
++       * (FenceValueCPUVirtualAddress).  Lets waits read completion directly
++       * without an event object or a wait syscall. */
++      volatile const UINT64 *drain_fence_cpu_va;
 +      uint64_t drain_value;
 +      mtx_t drain_lock;
     } ctx;
  
     struct {
-@@ -157,6 +200,9 @@ hr_to_nt(struct virtgpu *gpu, HRESULT hr)
+@@ -157,6 +204,9 @@ hr_to_nt(struct virtgpu *gpu, HRESULT hr)
        return STATUS_NO_MEMORY;
     case E_INVALIDARG:
        return STATUS_INVALID_PARAMETER;
@@ -3185,10 +3605,473 @@ index 0acb349..0628741 100644
     default:
        vn_log(gpu->instance, "Unknown HRESULT: %lx", hr);
        return STATUS_INVALID_PARAMETER;
-@@ -550,6 +596,101 @@ sim_submit_signal_syncs(struct virtgpu *gpu,
+@@ -183,8 +233,41 @@ struct sim_syncobj {
+    HANDLE pending_fd;
+    uint64_t pending_point;
+    bool pending_cpu;
++
++   /* vgpu: pending completion is the GPU drain fence value instead of an
++    * event handle (monitored-fence CPU VA fast path).  Non-zero when set. */
++   uint64_t pending_drain_value;
++
++   /* vgpu: lifetime.  The hash table holds one reference; every lookup adds
++    * one and its caller drops it with sim_syncobj_put.  destroy removes the
++    * entry and marks it removed; the object (and its event handle / mutex)
++    * is freed only when the last lookup reference has gone. */
++   uint32_t refs;
++   bool removed;
+ };
+ 
++/* vgpu: QPC helpers for the bounded monitored-fence spin. */
++static inline uint64_t
++virtgpu_qpc_now_us(void)
++{
++   static LONGLONG freq;
++   if (!freq) {
++      LARGE_INTEGER f;
++      QueryPerformanceFrequency(&f);
++      freq = f.QuadPart > 0 ? f.QuadPart : 1;
++   }
++   LARGE_INTEGER counter;
++   QueryPerformanceCounter(&counter);
++   return (uint64_t)((unsigned __int128)counter.QuadPart * 1000000 / freq);
++}
++
++static inline bool
++virtgpu_drain_done(struct virtgpu *gpu, uint64_t value)
++{
++   return gpu->ctx.drain_fence_cpu_va != NULL &&
++      *gpu->ctx.drain_fence_cpu_va >= value;
++}
++
+ static uint32_t
+ sim_syncobj_create(struct virtgpu *gpu, bool signaled)
+ {
+@@ -194,6 +277,8 @@ sim_syncobj_create(struct virtgpu *gpu, bool signaled)
+ 
+    mtx_init(&syncobj->mutex, mtx_plain);
+    syncobj->pending_fd = NULL;
++   syncobj->refs = 1; /* the hash-table reference */
++   syncobj->removed = false;
+ 
+    mtx_lock(&sim.mutex);
+ 
+@@ -248,29 +333,54 @@ sim_syncobj_create(struct virtgpu *gpu, bool signaled)
+    return syncobj_handle;
+ }
+ 
++static void
++sim_syncobj_free(struct sim_syncobj *syncobj)
++{
++   if (syncobj->pending_fd != NULL)
++      CloseHandle(syncobj->pending_fd);
++   mtx_destroy(&syncobj->mutex);
++   free(syncobj);
++}
++
++static void
++sim_syncobj_put(struct sim_syncobj *syncobj)
++{
++   bool do_free = false;
++   if (!syncobj)
++      return;
++   mtx_lock(&sim.mutex);
++   if (syncobj->refs > 0 && --syncobj->refs == 0 && syncobj->removed)
++      do_free = true;
++   mtx_unlock(&sim.mutex);
++   if (do_free)
++      sim_syncobj_free(syncobj);
++}
++
+ static void
+ sim_syncobj_destroy(struct virtgpu *gpu, uint32_t syncobj_handle)
+ {
+    struct sim_syncobj *syncobj = NULL;
++   bool do_free = false;
+ 
+    mtx_lock(&sim.mutex);
+ 
+-   struct hash_entry *entry = _mesa_hash_table_search(
+-      sim.syncobjs, (const void *)(uintptr_t)syncobj_handle);
+-   if (entry) {
+-      syncobj = entry->data;
+-      _mesa_hash_table_remove(sim.syncobjs, entry);
+-      util_idalloc_free(&sim.ida, syncobj_handle - 1);
++   if (sim.syncobjs) {
++      struct hash_entry *entry = _mesa_hash_table_search(
++         sim.syncobjs, (const void *)(uintptr_t)syncobj_handle);
++      if (entry) {
++         syncobj = entry->data;
++         _mesa_hash_table_remove(sim.syncobjs, entry);
++         util_idalloc_free(&sim.ida, syncobj_handle - 1);
++         syncobj->removed = true;
++         if (syncobj->refs > 0 && --syncobj->refs == 0)
++            do_free = true;
++      }
+    }
+ 
+    mtx_unlock(&sim.mutex);
+ 
+-   if (syncobj) {
+-      if (syncobj->pending_fd != NULL)
+-         CloseHandle(syncobj->pending_fd);
+-      mtx_destroy(&syncobj->mutex);
+-      free(syncobj);
+-   }
++   if (do_free)
++      sim_syncobj_free(syncobj);
+ }
+ 
+ static VkResult
+@@ -297,20 +407,90 @@ sim_syncobj_set_point_locked(struct sim_syncobj *syncobj, uint64_t point)
+       syncobj->pending_fd = NULL;
+       syncobj->pending_point = point;
+    }
++   if (syncobj->pending_drain_value != 0) {
++      syncobj->pending_drain_value = 0;
++      syncobj->pending_point = point;
++   }
+ }
+ 
+ static void
+-sim_syncobj_update_point_locked(struct vn_instance *instance,
++sim_syncobj_update_point_locked(struct virtgpu *gpu,
+                                 struct sim_syncobj *syncobj,
+                                 int poll_timeout)
+ {
++   /* vgpu: pending completion tracked by the GPU drain fence value.  Check
++    * the CPU-visible monitored fence directly; spin briefly, then fall back
++    * to the kernel monitored-fence wait (no event object needed). */
++   if (syncobj->pending_drain_value != 0) {
++      const uint64_t value = syncobj->pending_drain_value;
++      if (virtgpu_drain_done(gpu, value)) {
++         syncobj->pending_drain_value = 0;
++         syncobj->point = syncobj->pending_point;
++         return;
++      }
++      if (poll_timeout == 0)
++         return;
++
++      const bool infinite = poll_timeout == -1;
++      const uint64_t limit_us =
++         infinite ? (syncobj->pending_cpu ? 2000000ull : UINT64_MAX)
++                  : (uint64_t)poll_timeout * 1000ull;
++      const uint64_t start_us = virtgpu_qpc_now_us();
++      uint32_t polls = 0;
++      for (;;) {
++         if (virtgpu_drain_done(gpu, value)) {
++            syncobj->pending_drain_value = 0;
++            syncobj->point = syncobj->pending_point;
++            return;
++         }
++         const uint64_t elapsed_us = virtgpu_qpc_now_us() - start_us;
++         if (elapsed_us >= limit_us) {
++            if (infinite && syncobj->pending_cpu) {
++               vn_log(NULL, "cpu sync timed out after 2000ms; ignoring");
++               syncobj->pending_drain_value = 0;
++               syncobj->point = syncobj->pending_point;
++            }
++            return;
++         }
++         if (infinite && !syncobj->pending_cpu && elapsed_us >= 300 &&
++             gpu->ctx.drain_fence_cpu_va &&
++             gpu->d3dkmt.cb.waitForSynchronizationObjectFromCpu) {
++            UINT64 wait_value = value;
++            D3DKMT_WAITFORSYNCHRONIZATIONOBJECTFROMCPU wait = {
++               .hDevice = gpu->d3dkmt.device,
++               .ObjectCount = 1,
++               .ObjectHandleArray = &gpu->ctx.drain_fence,
++               .FenceValueArray = &wait_value,
++            };
++            NTSTATUS status =
++               gpu->d3dkmt.cb.waitForSynchronizationObjectFromCpu(&wait);
++            if (!NT_SUCCESS(status)) {
++               vn_log(gpu->instance, "vgpu: sync wait failed: 0x%lx", status);
++               return;
++            }
++            syncobj->pending_drain_value = 0;
++            syncobj->point = syncobj->pending_point;
++            return;
++         }
++         YieldProcessor();
++         polls++;
++         if ((polls & 63) == 0) {
++            if (infinite && syncobj->pending_cpu && elapsed_us >= 300 &&
++                (polls & 255) == 0)
++               Sleep(1);
++            else
++               SwitchToThread();
++         }
++      }
++   }
++
+    if (syncobj->pending_fd != NULL) {
+       VkResult result;
+       if (syncobj->pending_cpu) {
+          if (poll_timeout == -1) {
+             const int max_cpu_timeout = 2000;
+             poll_timeout = max_cpu_timeout;
+-            // vn_log(instance, "waiting for handle %p", syncobj->pending_fd);
++            // vn_log(gpu->instance, "waiting for handle %p", syncobj->pending_fd);
+             result = sim_syncobj_poll(syncobj->pending_fd, poll_timeout);
+             if (result == VK_TIMEOUT) {
+                vn_log(NULL, "cpu sync timed out after %dms; ignoring",
+@@ -318,11 +498,11 @@ sim_syncobj_update_point_locked(struct vn_instance *instance,
+                result = VK_SUCCESS;
+             }
+          } else {
+-            // vn_log(instance, "waiting for handle %p", syncobj->pending_fd);
++            // vn_log(gpu->instance, "waiting for handle %p", syncobj->pending_fd);
+             result = sim_syncobj_poll(syncobj->pending_fd, poll_timeout);
+          }
+       } else {
+-         // vn_log(instance, "waiting for handle %p", syncobj->pending_fd);
++         // vn_log(gpu->instance, "waiting for handle %p", syncobj->pending_fd);
+          result = sim_syncobj_poll(syncobj->pending_fd, poll_timeout);
+       }
+       if (result == VK_SUCCESS) {
+@@ -339,10 +519,14 @@ sim_syncobj_lookup(struct virtgpu *gpu, uint32_t syncobj_handle)
+    struct sim_syncobj *syncobj = NULL;
+ 
+    mtx_lock(&sim.mutex);
+-   struct hash_entry *entry = _mesa_hash_table_search(
+-      sim.syncobjs, (const void *)(uintptr_t)syncobj_handle);
+-   if (entry)
+-      syncobj = entry->data;
++   if (sim.syncobjs) {
++      struct hash_entry *entry = _mesa_hash_table_search(
++         sim.syncobjs, (const void *)(uintptr_t)syncobj_handle);
++      if (entry) {
++         syncobj = entry->data;
++         syncobj->refs++;
++      }
++   }
+    mtx_unlock(&sim.mutex);
+ 
+    return syncobj;
+@@ -358,6 +542,7 @@ sim_syncobj_reset(struct virtgpu *gpu, uint32_t syncobj_handle)
+    mtx_lock(&syncobj->mutex);
+    sim_syncobj_set_point_locked(syncobj, 0);
+    mtx_unlock(&syncobj->mutex);
++   sim_syncobj_put(syncobj);
+ 
+    return true;
+ }
+@@ -372,9 +557,10 @@ sim_syncobj_query(struct virtgpu *gpu,
+       return false;
+ 
+    mtx_lock(&syncobj->mutex);
+-   sim_syncobj_update_point_locked(gpu->instance, syncobj, 0);
++   sim_syncobj_update_point_locked(gpu, syncobj, 0);
+    *point = syncobj->point;
+    mtx_unlock(&syncobj->mutex);
++   sim_syncobj_put(syncobj);
+ 
+    return true;
+ }
+@@ -391,6 +577,7 @@ sim_syncobj_signal(struct virtgpu *gpu,
+    mtx_lock(&syncobj->mutex);
+    sim_syncobj_set_point_locked(syncobj, point);
+    mtx_unlock(&syncobj->mutex);
++   sim_syncobj_put(syncobj);
+ 
+    return true;
+ }
+@@ -412,17 +599,24 @@ sim_syncobj_submit(struct virtgpu *gpu,
+                               DUPLICATE_SAME_ACCESS);
+    if (!ret) {
+       vn_log(gpu->instance, "failed to dup sync handle");
++      sim_syncobj_put(syncobj);
+       return false;
+    }
+ 
+    mtx_lock(&syncobj->mutex);
+ 
+-   if (syncobj->pending_fd != NULL) {
++   if (syncobj->pending_drain_value != 0 &&
++       virtgpu_drain_done(gpu, syncobj->pending_drain_value)) {
++      syncobj->pending_drain_value = 0;
++      syncobj->point = syncobj->pending_point;
++   }
++   if (syncobj->pending_fd != NULL || syncobj->pending_drain_value != 0) {
+       mtx_unlock(&syncobj->mutex);
+ 
+       /* TODO */
+       vn_log(gpu->instance, "sorry, no simulated timeline semaphore");
+       CloseHandle(pending_fd);
++      sim_syncobj_put(syncobj);
+       return false;
+    }
+    if (syncobj->point >= point)
+@@ -433,6 +627,47 @@ sim_syncobj_submit(struct virtgpu *gpu,
+    syncobj->pending_cpu = cpu;
+ 
+    mtx_unlock(&syncobj->mutex);
++   sim_syncobj_put(syncobj);
++
++   return true;
++}
++
++/* vgpu: monitored-fence CPU VA fast path.  Track the pending signal by the
++ * GPU drain fence value; no DuplicateHandle / pending event per sync. */
++static bool
++sim_syncobj_submit_drain(struct virtgpu *gpu,
++                         uint32_t syncobj_handle,
++                         uint64_t drain_value,
++                         uint64_t point,
++                         bool cpu)
++{
++   struct sim_syncobj *syncobj = sim_syncobj_lookup(gpu, syncobj_handle);
++   if (!syncobj)
++      return false;
++
++   mtx_lock(&syncobj->mutex);
++
++   if (syncobj->pending_drain_value != 0 &&
++       virtgpu_drain_done(gpu, syncobj->pending_drain_value)) {
++      syncobj->pending_drain_value = 0;
++      syncobj->point = syncobj->pending_point;
++   }
++   if (syncobj->pending_fd != NULL || syncobj->pending_drain_value != 0) {
++      mtx_unlock(&syncobj->mutex);
++      /* TODO */
++      vn_log(gpu->instance, "sorry, no simulated timeline semaphore");
++      sim_syncobj_put(syncobj);
++      return false;
++   }
++   if (syncobj->point >= point)
++      vn_log(gpu->instance, "non-monotonic signaling");
++
++   syncobj->pending_drain_value = drain_value;
++   syncobj->pending_point = point;
++   syncobj->pending_cpu = cpu;
++
++   mtx_unlock(&syncobj->mutex);
++   sim_syncobj_put(syncobj);
+ 
+    return true;
+ }
+@@ -470,21 +705,23 @@ sim_syncobj_wait(struct virtgpu *gpu,
+       mtx_lock(&syncobj->mutex);
+ 
+       if (syncobj->point < point)
+-         sim_syncobj_update_point_locked(gpu->instance, syncobj,
+-                                         poll_timeout);
++         sim_syncobj_update_point_locked(gpu, syncobj, poll_timeout);
+ 
+       if (syncobj->point < point) {
+          if (wait->wait_any && i < wait->sync_count - 1 &&
+              syncobj->pending_fd == NULL) {
+             mtx_unlock(&syncobj->mutex);
++            sim_syncobj_put(syncobj);
+             continue;
+          }
+          errno = ETIME;
+          mtx_unlock(&syncobj->mutex);
++         sim_syncobj_put(syncobj);
+          return VK_TIMEOUT;
+       }
+ 
+       mtx_unlock(&syncobj->mutex);
++      sim_syncobj_put(syncobj);
+ 
+       if (wait->wait_any)
+          break;
+@@ -504,14 +741,51 @@ sim_syncobj_export(struct virtgpu *gpu, uint32_t syncobj_handle)
+ 
+    HANDLE fd = NULL;
+    HANDLE proc = GetCurrentProcess();
++   bool own_event = false;
++
+    mtx_lock(&syncobj->mutex);
+-   HANDLE in =
+-      syncobj->pending_fd != NULL ? syncobj->pending_fd : sim.signaled_fd;
+-   if (!DuplicateHandle(proc, in, proc, &fd, 0, false,
+-                        DUPLICATE_SAME_ACCESS)) {
+-      vn_log(gpu->instance, "failed to duplicate handle");
++
++   if (syncobj->pending_drain_value != 0) {
++      if (virtgpu_drain_done(gpu, syncobj->pending_drain_value)) {
++         syncobj->pending_drain_value = 0;
++         syncobj->point = syncobj->pending_point;
++      } else if (gpu->ctx.virt && gpu->ctx.drain_fence_cpu_va &&
++                 gpu->d3dkmt.cb.waitForSynchronizationObjectFromCpu) {
++         /* Register a one-shot async kernel wait on the monitored fence so
++          * the returned event signals when the pending point is reached. */
++         HANDLE event = CreateEventA(NULL, TRUE, FALSE, NULL);
++         if (event) {
++            UINT64 wait_value = syncobj->pending_drain_value;
++            D3DKMT_WAITFORSYNCHRONIZATIONOBJECTFROMCPU wait = {
++               .hDevice = gpu->d3dkmt.device,
++               .ObjectCount = 1,
++               .ObjectHandleArray = &gpu->ctx.drain_fence,
++               .FenceValueArray = &wait_value,
++               .hAsyncEvent = event,
++            };
++            if (NT_SUCCESS(gpu->d3dkmt.cb.waitForSynchronizationObjectFromCpu(&wait))) {
++               fd = event;
++               own_event = true;
++            } else {
++               CloseHandle(event);
++            }
++         } else {
++            vn_log(gpu->instance, "failed to create export event");
++         }
++      }
++   }
++
++   if (!own_event) {
++      HANDLE in =
++         syncobj->pending_fd != NULL ? syncobj->pending_fd : sim.signaled_fd;
++      if (!DuplicateHandle(proc, in, proc, &fd, 0, false,
++                           DUPLICATE_SAME_ACCESS)) {
++         vn_log(gpu->instance, "failed to duplicate handle");
++         fd = NULL;
++      }
+    }
+    mtx_unlock(&syncobj->mutex);
++   sim_syncobj_put(syncobj);
+ 
+    return fd;
+ }
+@@ -523,8 +797,11 @@ sim_syncobj_import(struct virtgpu *gpu, uint32_t syncobj_handle, HANDLE fd)
+    if (!syncobj)
+       return 0;
+ 
+-   if (!sim_syncobj_submit(gpu, syncobj_handle, fd, 1, false))
++   if (!sim_syncobj_submit(gpu, syncobj_handle, fd, 1, false)) {
++      sim_syncobj_put(syncobj);
+       return 0;
++   }
++   sim_syncobj_put(syncobj);
+ 
+    return syncobj_handle;
+ }
+@@ -550,6 +827,128 @@ sim_submit_signal_syncs(struct virtgpu *gpu,
     return VK_SUCCESS;
  }
  
++static VkResult
++sim_submit_signal_syncs_drain(struct virtgpu *gpu,
++                              uint64_t drain_value,
++                              struct vn_renderer_sync *const *syncs,
++                              const uint64_t *sync_values,
++                              uint32_t sync_count,
++                              bool cpu)
++{
++   for (uint32_t i = 0; i < sync_count; i++) {
++      struct virtgpu_sync *sync = (struct virtgpu_sync *)syncs[i];
++      const uint64_t pending_point = sync_values[i];
++
++      if (!sim_syncobj_submit_drain(gpu, sync->syncobj_handle, drain_value,
++                                    pending_point, cpu)) {
++         return VK_ERROR_DEVICE_LOST;
++      }
++   }
++
++   return VK_SUCCESS;
++}
++
 +/* vgpu: KMD SHMEM_GPU_BASE_VA.  D3DKMTSubmitCommand needs a nonzero Commands
 + * GPU VA; the KMD takes the command body from the private data instead. */
 +#define VIRTGPU_SHMEM_GPU_BASE_VA 0x700000000ull
@@ -3227,6 +4110,8 @@ index 0acb349..0628741 100644
 +   gpu->ctx.kmt = create.hContext;
 +   gpu->ctx.virt = true;
 +   gpu->ctx.drain_fence = fence.hSyncObject;
++   gpu->ctx.drain_fence_cpu_va =
++      (volatile const UINT64 *)fence.Info.MonitoredFence.FenceValueCPUVirtualAddress;
 +   gpu->ctx.drain_value = 0;
 +   /* no kernel command buffer or allocation lists on a virtual context */
 +   gpu->ctx.cmd_buf = NULL;
@@ -3279,15 +4164,19 @@ index 0acb349..0628741 100644
 +      .PrivateDriverDataSize = sizeof(priv),
 +   };
 +   NTSTATUS status = gpu->d3dkmt.cb.submitCommand(&submit);
-+   if (!NT_SUCCESS(status))
++   if (!NT_SUCCESS(status)) {
 +      vn_log(gpu->instance, "vgpu: D3DKMTSubmitCommand(type %u) failed: 0x%lx", type, status);
++      /* the ring cannot submit any more; mark the renderer lost so the next
++       * ring write returns VK_ERROR_DEVICE_LOST instead of asserting */
++      p_atomic_set(&gpu->base.lost, 1);
++   }
 +   return status;
 +}
 +
  static NTSTATUS
  virtgpu_ioctl_create_context(struct virtgpu *gpu)
  {
-@@ -577,6 +718,9 @@ virtgpu_ioctl_create_context(struct virtgpu *gpu)
+@@ -577,6 +976,9 @@ virtgpu_ioctl_create_context(struct virtgpu *gpu)
  
        return STATUS_SUCCESS;
     } else {
@@ -3297,25 +4186,43 @@ index 0acb349..0628741 100644
        D3DKMT_CREATECONTEXT context = {
           .hDevice = gpu->d3dkmt.device,
           .ClientHint = D3DKMT_CLIENTHINT_VULKAN,
-@@ -663,6 +807,33 @@ virtgpu_ioctl_render(struct virtgpu *gpu,
+@@ -660,9 +1062,51 @@ virtgpu_ioctl_render(struct virtgpu *gpu,
+    }
+ }
+ 
++static NTSTATUS
++virtgpu_drain_signal(struct virtgpu *gpu, UINT64 *out_value)
++{
++   /* vgpu: dxgkrnl rejects a GPU signal below one already queued: mint and
++    * queue in value order */
++   mtx_lock(&gpu->ctx.drain_lock);
++   const UINT64 value = ++gpu->ctx.drain_value;
++   D3DKMT_SIGNALSYNCHRONIZATIONOBJECTFROMGPU signal = {
++      .hContext = gpu->ctx.kmt,
++      .ObjectCount = 1,
++      .ObjectHandleArray = &gpu->ctx.drain_fence,
++      .MonitoredFenceValueArray = &value,
++   };
++   NTSTATUS status = gpu->d3dkmt.cb.signalSynchronizationObjectFromGpu(&signal);
++   mtx_unlock(&gpu->ctx.drain_lock);
++   if (!NT_SUCCESS(status))
++      return status;
++   if (out_value)
++      *out_value = value;
++   return STATUS_SUCCESS;
++}
++
  static NTSTATUS
  virtgpu_ioctl_signal(struct virtgpu *gpu, HANDLE fence)
  {
 +   if (gpu->ctx.virt) {
-+      /* dxgkrnl rejects a GPU signal below one already queued: mint and
-+       * queue in value order */
-+      mtx_lock(&gpu->ctx.drain_lock);
-+      const UINT64 value = ++gpu->ctx.drain_value;
-+      D3DKMT_SIGNALSYNCHRONIZATIONOBJECTFROMGPU signal = {
-+         .hContext = gpu->ctx.kmt,
-+         .ObjectCount = 1,
-+         .ObjectHandleArray = &gpu->ctx.drain_fence,
-+         .MonitoredFenceValueArray = &value,
-+      };
-+      NTSTATUS status = gpu->d3dkmt.cb.signalSynchronizationObjectFromGpu(&signal);
-+      mtx_unlock(&gpu->ctx.drain_lock);
++      UINT64 value;
++      NTSTATUS status = virtgpu_drain_signal(gpu, &value);
 +      if (!NT_SUCCESS(status))
 +         return status;
++      /* the CPU-visible fence value already passed: no kernel wait needed */
++      if (virtgpu_drain_done(gpu, value))
++         return STATUS_SUCCESS;
 +
 +      /* hAsyncEvent: returns at once, the event is set once the fence passes */
 +      D3DKMT_WAITFORSYNCHRONIZATIONOBJECTFROMCPU wait = {
@@ -3331,7 +4238,7 @@ index 0acb349..0628741 100644
     if (gpu->ddicb != NULL) {
        D3DDDICB_SIGNALSYNCHRONIZATIONOBJECT2 signal = {
             .hContext = gpu->ctx.h,
-@@ -702,6 +873,20 @@ sim_submit(struct virtgpu *gpu, const struct vn_renderer_submit *submit)
+@@ -702,6 +1146,20 @@ sim_submit(struct virtgpu *gpu, const struct vn_renderer_submit *submit)
        const struct vn_renderer_submit_batch *batch = &submit->batches[i];
        mtx_lock(&gpu->ctx.lock);
  
@@ -3352,38 +4259,59 @@ index 0acb349..0628741 100644
        for (uint32_t i = 0; i < submit->bo_count; i++) {
           struct virtgpu_bo *bo = (struct virtgpu_bo *)submit->bos[i];
           assert(bo->alloc != 0);
-@@ -726,18 +911,23 @@ sim_submit(struct virtgpu *gpu, const struct vn_renderer_submit *submit)
+@@ -726,19 +1184,40 @@ sim_submit(struct virtgpu *gpu, const struct vn_renderer_submit *submit)
           break;
        }
  
 +signal_syncs:
        if (batch->sync_count > 0) {
-          HANDLE fence = CreateEventA(NULL, TRUE, FALSE, NULL);
+-         HANDLE fence = CreateEventA(NULL, TRUE, FALSE, NULL);
 -         // vn_log(gpu->instance, "created handle %p", fence);
 -         NTSTATUS status = virtgpu_ioctl_signal(gpu, fence);
 -         if (!NT_SUCCESS(status)) {
 -            vn_log(gpu->instance, "failed to execbuffer: 0x%lx", status);
-+         if (!fence) {
-+            ret = VK_ERROR_OUT_OF_HOST_MEMORY;
-             break;
-          }
+-            break;
+-         }
++         if (gpu->ctx.virt && gpu->ctx.drain_fence_cpu_va) {
++            /* vgpu: queue the GPU drain signal and let each sync track the
++             * monitored fence value directly (no CreateEventA /
++             * DuplicateHandle / CloseHandle per submit). */
++            UINT64 drain_value;
++            NTSTATUS status = virtgpu_drain_signal(gpu, &drain_value);
++            if (NT_SUCCESS(status)) {
++               ret = sim_submit_signal_syncs_drain(
++                  gpu, drain_value, batch->syncs, batch->sync_values,
++                  batch->sync_count, batch->ring_idx == 0);
++            } else {
++               vn_log(gpu->instance, "failed to execbuffer: 0x%lx", status);
++               ret = VK_ERROR_DEVICE_LOST;
++            }
++         } else {
++            HANDLE fence = CreateEventA(NULL, TRUE, FALSE, NULL);
++            if (!fence) {
++               ret = VK_ERROR_OUT_OF_HOST_MEMORY;
++               break;
++            }
  
 -         ret = sim_submit_signal_syncs(gpu, fence, batch->syncs,
 -                                       batch->sync_values, batch->sync_count,
 -                                       batch->ring_idx == 0);
-+         NTSTATUS status = virtgpu_ioctl_signal(gpu, fence);
-+         if (NT_SUCCESS(status)) {
-+            ret = sim_submit_signal_syncs(gpu, fence, batch->syncs,
-+                                          batch->sync_values, batch->sync_count,
-+                                          batch->ring_idx == 0);
-+         } else {
-+            vn_log(gpu->instance, "failed to execbuffer: 0x%lx", status);
-+            ret = VK_ERROR_DEVICE_LOST;
+-         CloseHandle(fence);
++            NTSTATUS status = virtgpu_ioctl_signal(gpu, fence);
++            if (NT_SUCCESS(status)) {
++               ret = sim_submit_signal_syncs(gpu, fence, batch->syncs,
++                                             batch->sync_values, batch->sync_count,
++                                             batch->ring_idx == 0);
++            } else {
++               vn_log(gpu->instance, "failed to execbuffer: 0x%lx", status);
++               ret = VK_ERROR_DEVICE_LOST;
++            }
++            CloseHandle(fence);
 +         }
-          CloseHandle(fence);
           if (ret != VK_SUCCESS)
              break;
-@@ -774,7 +964,7 @@ virtgpu_ioctl_getparam(struct virtgpu *gpu,
+       }
+@@ -774,7 +1253,7 @@ virtgpu_ioctl_getparam(struct virtgpu *gpu,
  }
  
  static NTSTATUS
@@ -3392,7 +4320,7 @@ index 0acb349..0628741 100644
  {
     if (gpu->ddicb != NULL) {
        D3DDDICB_ESCAPE escape = {
-@@ -797,6 +987,179 @@ virtgpu_ioctl_escape(struct virtgpu *gpu, VIOGPU_ESCAPE *priv)
+@@ -797,6 +1276,232 @@ virtgpu_ioctl_escape(struct virtgpu *gpu, VIOGPU_ESCAPE *priv)
     }
  }
  
@@ -3453,9 +4381,15 @@ index 0acb349..0628741 100644
 +      return EXCEPTION_CONTINUE_SEARCH;
 +
 +   const char *addr = (const char *)rec->ExceptionInformation[1];
++   const bool is_write = rec->ExceptionInformation[0] == 1;
 +   LONG ret = EXCEPTION_CONTINUE_SEARCH;
 +
-+   AcquireSRWLockShared(&virtgpu_va_guard.lock);
++   /* Serialize handler entries: after an adapter stop several threads of the
++    * same process fault on the same dead view at once.  With concurrent
++    * handlers the first one commits the page and the second then sees a
++    * committed, writable page, mistakes it for a live mapping and escalates
++    * the fault to an unhandled crash. */
++   AcquireSRWLockExclusive(&virtgpu_va_guard.lock);
 +   hash_table_foreach(virtgpu_va_guard.ranges, entry) {
 +      struct virtgpu_va_range *range = entry->data;
 +      if (addr < range->base || addr >= range->base + range->size)
@@ -3472,14 +4406,54 @@ index 0acb349..0628741 100644
 +         start = range->base;
 +      MEMORY_BASIC_INFORMATION mbi = { 0 };
 +      const SIZE_T q = VirtualQuery(start, &mbi, sizeof(mbi));
++      const BYTE *mbase = (const BYTE *)mbi.BaseAddress;
++      const BYTE *fault = (const BYTE *)addr;
++      const bool covers = q == sizeof(mbi) && mbase <= fault &&
++                          fault < mbase + mbi.RegionSize;
++      /* A committed, accessible page covering the fault was repaired by a
++       * concurrent handler (or by another mapping that now backs the VA):
++       * the faulting access can simply be retried. */
++      const DWORD access = is_write
++         ? PAGE_READWRITE | PAGE_WRITECOPY |
++           PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY
++         : PAGE_READONLY | PAGE_READWRITE | PAGE_WRITECOPY |
++           PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE |
++           PAGE_EXECUTE_WRITECOPY;
 +      void *mem = NULL;
++      if (covers && mbi.State == MEM_COMMIT &&
++          !(mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS)) &&
++          (mbi.Protect & access)) {
++         p_atomic_set(&range->gpu->base.lost, 1);
++         ret = EXCEPTION_CONTINUE_EXECUTION;
++         break;
++      }
++      /* audit M-1: a write fault inside a registered dead-view range on a
++       * committed but non-writable page (the VA was reused by another thread
++       * between the KMD unmap and its reservation, e.g. a read-only file
++       * view).  Log it and try to make the page writable so the stale write
++       * does not kill the process; the renderer is marked lost. */
++      if (covers && mbi.State == MEM_COMMIT && is_write &&
++          !(mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS)) && !(mbi.Protect & access)) {
++         vn_log(range->gpu->instance,
++                "vgpu: VA guard write fault on committed non-writable range base=%p addr=%p protect=0x%lx type=0x%lx",
++                range->base, (void *)addr, (unsigned long)mbi.Protect, (unsigned long)mbi.Type);
++         char *end = MIN2(range->base + range->size,
++                          (char *)mbi.BaseAddress + mbi.RegionSize);
++         DWORD old = 0;
++         if (VirtualProtect(start, end - start, PAGE_READWRITE, &old)) {
++            p_atomic_set(&range->gpu->base.lost, 1);
++            ret = EXCEPTION_CONTINUE_EXECUTION;
++         }
++         break;
++      }
 +      if (q == sizeof(mbi) && mbi.State == MEM_RESERVE &&
 +          mbi.Type == MEM_PRIVATE) {
 +         char *end = MIN2(range->base + range->size,
 +                          (char *)mbi.BaseAddress + mbi.RegionSize);
 +         mem = VirtualAlloc(start, end - start, MEM_COMMIT, PAGE_READWRITE);
 +      } else if (q == sizeof(mbi) && mbi.State == MEM_FREE) {
-+         char *end = MIN2(range->base + range->size, start + mbi.RegionSize);
++         char *end = MIN2(range->base + range->size,
++                          (char *)mbi.BaseAddress + mbi.RegionSize);
 +         mem = VirtualAlloc(start, end - start, MEM_RESERVE | MEM_COMMIT,
 +                            PAGE_READWRITE);
 +      }
@@ -3489,7 +4463,7 @@ index 0acb349..0628741 100644
 +      }
 +      break;
 +   }
-+   ReleaseSRWLockShared(&virtgpu_va_guard.lock);
++   ReleaseSRWLockExclusive(&virtgpu_va_guard.lock);
 +
 +   return ret;
 +}
@@ -3537,12 +4511,16 @@ index 0acb349..0628741 100644
 +   if (entry && entry->data == range)
 +      _mesa_hash_table_remove(virtgpu_va_guard.ranges, entry);
 +   range->base = NULL;
-+   /* the handler must not outlive this DLL */
++   /* the handler must not outlive this DLL (a VEH pointing into an unloaded
++    * vulkan_virtio is called on any later fault in the process) */
++   HANDLE handler = NULL;
 +   if (!virtgpu_va_guard.ranges->entries && virtgpu_va_guard.handler) {
-+      RemoveVectoredExceptionHandler(virtgpu_va_guard.handler);
++      handler = virtgpu_va_guard.handler;
 +      virtgpu_va_guard.handler = NULL;
 +   }
 +   ReleaseSRWLockExclusive(&virtgpu_va_guard.lock);
++   if (handler)
++      RemoveVectoredExceptionHandler(handler);
 +}
 +
 +/* drop whatever views of this renderer are still registered (leaked after
@@ -3554,6 +4532,7 @@ index 0acb349..0628741 100644
 +   if (!virtgpu_va_guard.ranges)
 +      return;
 +
++   HANDLE handler = NULL;
 +   AcquireSRWLockExclusive(&virtgpu_va_guard.lock);
 +   hash_table_foreach(virtgpu_va_guard.ranges, entry) {
 +      struct virtgpu_va_range *range = entry->data;
@@ -3563,22 +4542,57 @@ index 0acb349..0628741 100644
 +      }
 +   }
 +   if (!virtgpu_va_guard.ranges->entries && virtgpu_va_guard.handler) {
-+      RemoveVectoredExceptionHandler(virtgpu_va_guard.handler);
++      handler = virtgpu_va_guard.handler;
 +      virtgpu_va_guard.handler = NULL;
 +   }
 +   ReleaseSRWLockExclusive(&virtgpu_va_guard.lock);
++   if (handler)
++      RemoveVectoredExceptionHandler(handler);
 +}
 +
  static NTSTATUS
  virtgpu_ioctl_get_caps(struct virtgpu *gpu,
                         uint32_t id,
-@@ -819,8 +1182,38 @@ virtgpu_ioctl_get_caps(struct virtgpu *gpu,
+@@ -819,8 +1524,71 @@ virtgpu_ioctl_get_caps(struct virtgpu *gpu,
  }
  
  static NTSTATUS
 -virtgpu_ioctl_init_map(struct virtgpu *gpu, D3DKMT_HANDLE handle)
 +virtgpu_ioctl_wait(struct virtgpu *gpu)
- {
++{
++   /* vgpu: monitored-fence CPU VA fast path.  Read FenceValueCPUVirtualAddress
++    * directly and spin briefly (QPC-bounded) before blocking in the kernel
++    * wait; no CreateEventA/WaitForSingleObject here. */
++   if (gpu->ctx.virt && gpu->ctx.drain_fence_cpu_va) {
++      UINT64 value;
++      NTSTATUS status = virtgpu_drain_signal(gpu, &value);
++      if (!NT_SUCCESS(status)) {
++         vn_log(gpu->instance, "vgpu: sync signal failed: 0x%lx", status);
++         return status;
++      }
++
++      const uint64_t spin_end = virtgpu_qpc_now_us() + 300;
++      uint32_t polls = 0;
++      while (!virtgpu_drain_done(gpu, value)) {
++         if (virtgpu_qpc_now_us() >= spin_end) {
++            D3DKMT_WAITFORSYNCHRONIZATIONOBJECTFROMCPU wait = {
++               .hDevice = gpu->d3dkmt.device,
++               .ObjectCount = 1,
++               .ObjectHandleArray = &gpu->ctx.drain_fence,
++               .FenceValueArray = &value,
++            };
++            status = gpu->d3dkmt.cb.waitForSynchronizationObjectFromCpu(&wait);
++            if (!NT_SUCCESS(status))
++               vn_log(gpu->instance, "vgpu: monitored fence wait failed: 0x%lx", status);
++            return status;
++         }
++         YieldProcessor();
++         if ((++polls & 63) == 0)
++            SwitchToThread();
++      }
++      return STATUS_SUCCESS;
++   }
++
 +   HANDLE fence = CreateEventA(NULL, TRUE, FALSE, NULL);
 +   if (!fence)
 +      return STATUS_NO_MEMORY;
@@ -3597,7 +4611,7 @@ index 0acb349..0628741 100644
 +static NTSTATUS
 +virtgpu_ioctl_init_map(struct virtgpu *gpu, D3DKMT_HANDLE handle,
 +                       uint32_t res_id)
-+{
+ {
 +   if (gpu->ctx.virt) {
 +      const ULONG payload = res_id;
 +      mtx_lock(&gpu->ctx.lock);
@@ -3612,7 +4626,7 @@ index 0acb349..0628741 100644
     mtx_lock(&gpu->ctx.lock);
  
     gpu->ctx.alloc_list[0].hAllocation = handle;
-@@ -843,24 +1236,24 @@ virtgpu_ioctl_init_map(struct virtgpu *gpu, D3DKMT_HANDLE handle)
+@@ -843,24 +1611,24 @@ virtgpu_ioctl_init_map(struct virtgpu *gpu, D3DKMT_HANDLE handle)
        return status;
     }
  
@@ -3651,7 +4665,7 @@ index 0acb349..0628741 100644
     mtx_lock(&gpu->ctx.lock);
  
     gpu->ctx.alloc_list[0].hAllocation = handle;
-@@ -883,37 +1276,7 @@ virtgpu_ioctl_destroy_map(struct virtgpu *gpu, D3DKMT_HANDLE handle)
+@@ -883,37 +1651,7 @@ virtgpu_ioctl_destroy_map(struct virtgpu *gpu, D3DKMT_HANDLE handle)
        return status;
     }
  
@@ -3690,7 +4704,7 @@ index 0acb349..0628741 100644
  }
  
  #define VIRTGPU_SYNC_OR_RETURN_NTSTATUS(gpu) \
-@@ -924,6 +1287,18 @@ virtgpu_ioctl_wait(struct virtgpu *gpu)
+@@ -924,6 +1662,24 @@ virtgpu_ioctl_wait(struct virtgpu *gpu)
        } \
     } while (0)
  
@@ -3706,10 +4720,16 @@ index 0acb349..0628741 100644
 +          (uint32_t)InterlockedIncrement(&counter);
 +}
 +
++static NTSTATUS
++virtgpu_ioctl_resource_destroy_blob(struct virtgpu *gpu,
++                                   D3DKMT_HANDLE alloc_handle,
++                                   D3DKMT_HANDLE res_kmt,
++                                   HANDLE res_h);
++
  static NTSTATUS
  virtgpu_ioctl_resource_create_blob(struct virtgpu *gpu,
                                     uint32_t blob_mem,
-@@ -934,19 +1309,29 @@ virtgpu_ioctl_resource_create_blob(struct virtgpu *gpu,
+@@ -934,19 +1690,29 @@ virtgpu_ioctl_resource_create_blob(struct virtgpu *gpu,
                                     D3DKMT_HANDLE *alloc_handle,
                                     D3DKMT_HANDLE *res_kmt_local,
                                     D3DKMT_HANDLE *res_kmt_global,
@@ -3748,15 +4768,44 @@ index 0acb349..0628741 100644
  
     VIOGPU_CREATE_RESOURCE_EXCHANGE res_priv = { 0 };
  
-@@ -991,6 +1376,7 @@ virtgpu_ioctl_resource_create_blob(struct virtgpu *gpu,
+@@ -959,7 +1725,8 @@ virtgpu_ioctl_resource_create_blob(struct virtgpu *gpu,
+    bool is_mappable = !!(blob_flags & VIOGPU_BLOB_FLAG_USE_MAPPABLE);
+ 
+    // TODO: is this required?
+-   VIRTGPU_SYNC_OR_RETURN_NTSTATUS(gpu);
++   if (!NT_SUCCESS(virtgpu_ioctl_wait(gpu)))
++      return p_atomic_read(&gpu->base.lost) ? STATUS_DEVICE_REMOVED : STATUS_UNSUCCESSFUL;
+ 
+    if (gpu->ddicb != NULL) {
+       D3DDDICB_ALLOCATE alloc = {
+@@ -991,6 +1758,9 @@ virtgpu_ioctl_resource_create_blob(struct virtgpu *gpu,
        };
        NTSTATUS status = gpu->d3dkmt.cb.createAllocation(&alloc);
        if (!NT_SUCCESS(status)) {
 +         vn_log(gpu->instance, "vgpu: D3DKMTCreateAllocation failed: 0x%lx", status);
++         if (status == (NTSTATUS)0xC00002B6L)
++            p_atomic_set(&gpu->base.lost, 1);
           return status;
        }
        *res_kmt_local = alloc.hResource;
-@@ -1008,22 +1394,47 @@ virtgpu_ioctl_resource_create_blob(struct virtgpu *gpu,
+@@ -1001,29 +1771,66 @@ virtgpu_ioctl_resource_create_blob(struct virtgpu *gpu,
+    }
+ 
+    // TODO: is this required?
+-   VIRTGPU_SYNC_OR_RETURN_NTSTATUS(gpu);
++   {
++      NTSTATUS sync_status = virtgpu_ioctl_wait(gpu);
++      if (!NT_SUCCESS(sync_status)) {
++         /* audit H-3: the allocation was created above; release it. */
++         virtgpu_ioctl_resource_destroy_blob(gpu, *alloc_handle, *res_kmt_local, *res_h);
++         *alloc_handle = 0;
++         *res_kmt_local = 0;
++         return sync_status;
++      }
++   }
+ 
+    VIOGPU_ESCAPE res_info = {
+       .Type = VIOGPU_RES_INFO,
        .DataLength = sizeof(res_info.ResourceInfo),
        .ResourceInfo = {
           .ResHandle = *alloc_handle,
@@ -3779,6 +4828,8 @@ index 0acb349..0628741 100644
 +      status = virtgpu_ioctl_escape(gpu, &res_info);
 +      if (!NT_SUCCESS(status)) {
 +         vn_log(gpu->instance, "vgpu: RES_INFO escape failed: 0x%lx", status);
++         /* audit H-3: release the KMD allocation instead of leaking it. */
++         virtgpu_ioctl_resource_destroy_blob(gpu, *alloc_handle, *res_kmt_local, *res_h);
 +         return status;
 +      }
 +      if (res_info.ResourceInfo.IsBlob && res_info.ResourceInfo.IsCreated)
@@ -3787,6 +4838,7 @@ index 0acb349..0628741 100644
 +         vn_log(gpu->instance, "vgpu: RES_INFO blob=%d created=%d after %d tries",
 +                (int)res_info.ResourceInfo.IsBlob, (int)res_info.ResourceInfo.IsCreated,
 +                attempt + 1);
++         virtgpu_ioctl_resource_destroy_blob(gpu, *alloc_handle, *res_kmt_local, *res_h);
 +         return STATUS_INVALID_PARAMETER;
 +      }
 +      Sleep(1);
@@ -3813,7 +4865,7 @@ index 0acb349..0628741 100644
  }
  
  static NTSTATUS
-@@ -1277,9 +1688,69 @@ virtgpu_init_params(struct virtgpu *gpu)
+@@ -1277,9 +2084,69 @@ virtgpu_init_params(struct virtgpu *gpu)
     return VK_SUCCESS;
  }
  
@@ -3883,7 +4935,20 @@ index 0acb349..0628741 100644
     DISPLAY_DEVICE adapter = {
        .cb = sizeof(adapter),
     };
-@@ -1379,10 +1850,24 @@ virtgpu_open(struct virtgpu *gpu, void *info)
+@@ -1298,10 +2165,10 @@ virtgpu_find_adapter(struct virtgpu *gpu)
+                vn_log(gpu->instance, "failed to open adapter %s: 0x%lx",
+                       adapter.DeviceName, status);
+             }
+-
++            DeleteDC(hdc);
+             continue;
+          }
+-         // TODO: ReleaseDC(NULL, hdc);
++         DeleteDC(hdc);
+          gpu->d3dkmt.adapter = open_adapter.hAdapter;
+          gpu->d3dkmt.luid = open_adapter.AdapterLuid;
+ 
+@@ -1379,10 +2246,26 @@ virtgpu_open(struct virtgpu *gpu, void *info)
           (void *)GetProcAddress(gdi32lib, "D3DKMTOpenAdapterFromHdc");
        gpu->d3dkmt.cb.closeAdapter =
           (void *)GetProcAddress(gdi32lib, "D3DKMTCloseAdapter");
@@ -3908,11 +4973,13 @@ index 0acb349..0628741 100644
 +      if (result != VK_SUCCESS) {
 +         if (VN_DEBUG(INIT))
 +            vn_log(gpu->instance, "vgpu: no virtio-gpu adapter found");
++         FreeLibrary(gpu->d3dkmt.lib);
++         gpu->d3dkmt.lib = NULL;
 +         return VK_ERROR_INCOMPATIBLE_DRIVER;
        }
     }
  
-@@ -1394,6 +1879,75 @@ virtgpu_open(struct virtgpu *gpu, void *info)
+@@ -1394,6 +2277,75 @@ virtgpu_open(struct virtgpu *gpu, void *info)
     return VK_SUCCESS;
  }
  
@@ -3988,7 +5055,63 @@ index 0acb349..0628741 100644
  static uint32_t
  virtgpu_bo_blob_flags(struct virtgpu *gpu,
                        VkMemoryPropertyFlags flags,
-@@ -1496,11 +2050,20 @@ virtgpu_ioctl_open_resource(struct virtgpu *gpu,
+@@ -1418,10 +2370,14 @@ virtgpu_ioctl_open_resource(struct virtgpu *gpu,
+                             D3DKMT_HANDLE *alloc,
+                             D3DKMT_HANDLE *res_kmt_local,
+                             VIOGPU_RES_INFO_REQ *res_info,
++                            uint64_t *out_cookie,
+                             const VkD3DDDIOpenResource *d3d_open)
+ {
++   if (out_cookie)
++      *out_cookie = 0;
+    if (gpu->ddicb != NULL) {
+-      assert(d3d_open != NULL);
++      if (d3d_open == NULL || d3d_open->pOpenResource == NULL)
++         return STATUS_INVALID_PARAMETER;
+ 
+       //const VIOGPU_CREATE_ALLOCATION_EXCHANGE *alloc_priv =
+       //   d3d_open->pOpenResource->pOpenAllocationInfo[0].pPrivateDriverData;
+@@ -1432,6 +2388,8 @@ virtgpu_ioctl_open_resource(struct virtgpu *gpu,
+          d3d_open->pOpenResource->hKMResource.handle;
+ 
+       *res_info = *(VIOGPU_RES_INFO_REQ *) d3d_open->pResourceInfo;
++      if (out_cookie)
++         *out_cookie = res_info->LookupCookie;
+ 
+       return STATUS_SUCCESS;
+    } else {
+@@ -1445,8 +2403,10 @@ virtgpu_ioctl_open_resource(struct virtgpu *gpu,
+          return status;
+       }
+ 
+-      assert(query.ResourcePrivateDriverDataSize >= sizeof(VIOGPU_CREATE_RESOURCE_EXCHANGE));
+-      assert(query.TotalPrivateDriverDataSize >= sizeof(VIOGPU_CREATE_ALLOCATION_EXCHANGE) * query.NumAllocations);
++      if (query.ResourcePrivateDriverDataSize < sizeof(VIOGPU_CREATE_RESOURCE_EXCHANGE) ||
++          query.TotalPrivateDriverDataSize < sizeof(VIOGPU_CREATE_ALLOCATION_EXCHANGE) * query.NumAllocations ||
++          query.NumAllocations < 1 || query.NumAllocations > 4)
++         return STATUS_INVALID_PARAMETER;
+ 
+       size_t runtime_data_off = 0;
+       size_t res_priv_off =
+@@ -1459,6 +2419,8 @@ virtgpu_ioctl_open_resource(struct virtgpu *gpu,
+       size_t total_size = alloc_list_off + sizeof(D3DDDI_OPENALLOCATIONINFO) *
+                                               query.NumAllocations;
+       void *data = calloc(total_size, 1);
++      if (data == NULL)
++         return STATUS_NO_MEMORY;
+       uintptr_t p = (uintptr_t)data;
+ 
+       void *runtime = (void *)(p + runtime_data_off);
+@@ -1485,6 +2447,8 @@ virtgpu_ioctl_open_resource(struct virtgpu *gpu,
+ 
+       status = gpu->d3dkmt.cb.openResource(&open);
+       if (!NT_SUCCESS(status)) {
++         if (status == STATUS_DEVICE_REMOVED)
++            p_atomic_set(&gpu->base.lost, 1);
+          goto end;
+       }
+ 
+@@ -1496,16 +2460,37 @@ virtgpu_ioctl_open_resource(struct virtgpu *gpu,
        *alloc = alloc_list[0].hAllocation;
        *res_kmt_local = open.hResource;
  
@@ -3999,6 +5122,8 @@ index 0acb349..0628741 100644
 +      if (alloc_list[0].PrivateDriverDataSize >= sizeof(VIOGPU_CREATE_ALLOCATION_EXCHANGE_EX))
 +         cookie = ((const VIOGPU_CREATE_ALLOCATION_EXCHANGE_EX *)alloc_list[0].pPrivateDriverData)
 +                     ->LookupCookie;
++      if (out_cookie)
++         *out_cookie = cookie;
 +
        VIOGPU_ESCAPE res_esc = {
           .Type = VIOGPU_RES_INFO,
@@ -4009,7 +5134,22 @@ index 0acb349..0628741 100644
           },
        };
  
-@@ -1516,6 +2079,83 @@ virtgpu_ioctl_open_resource(struct virtgpu *gpu,
+       status = virtgpu_ioctl_escape(gpu, &res_esc);
+       if (!NT_SUCCESS(status)) {
++         /* audit H-3: do not leak the opened KMD resource on a RES_INFO
++          * failure; close the open we just made and clear the outputs so
++          * the caller's fallback cannot adopt a dead handle. */
++         D3DKMT_DESTROYALLOCATION destroy = {
++            .hDevice = gpu->d3dkmt.device,
++            .hResource = open.hResource,
++         };
++         gpu->d3dkmt.cb.destroyAllocation(&destroy);
++         *alloc = 0;
++         *res_kmt_local = 0;
+          goto end;
+       }
+       *res_info = res_esc.ResourceInfo;
+@@ -1516,6 +2501,94 @@ virtgpu_ioctl_open_resource(struct virtgpu *gpu,
     }
  }
  
@@ -4076,6 +5216,17 @@ index 0acb349..0628741 100644
 +   if (!NT_SUCCESS(status)) {
 +      vn_log(gpu->instance, "vgpu: IMPORT CreateAllocation(res_id=%lu) failed: 0x%lx",
 +             (unsigned long)resolve_esc.ResResolveShared.ResId, status);
++      /* vgpu: dxgkrnl invalidated every D3DKMT device of this process at the
++       * RDP display-mode transition.  Rebuilding the device in place used to
++       * leave the virtual context, drain fence (and its mapped CPU VA) and
++       * every opened allocation handle bound to the destroyed device (audit
++       * C-2).  Mark the renderer lost instead; the verified DXVK instance
++       * invalidation + UMD retry rebuild the whole Vulkan instance/renderer
++       * on a fresh device. */
++      if (status == (NTSTATUS)0xC00002B6L) {
++         p_atomic_set(&gpu->base.lost, 1);
++         vn_log(gpu->instance, "vgpu: IMPORT CreateAllocation -> DEVICE_REMOVED; renderer marked lost");
++      }
 +      return status;
 +   }
 +
@@ -4093,23 +5244,40 @@ index 0acb349..0628741 100644
  static VkResult
  virtgpu_bo_create_from_handle(struct vn_renderer *renderer,
                                VkDeviceSize size,
-@@ -1536,7 +2176,7 @@ virtgpu_bo_create_from_handle(struct vn_renderer *renderer,
+@@ -1528,29 +2601,47 @@ virtgpu_bo_create_from_handle(struct vn_renderer *renderer,
+ {
+    struct virtgpu *gpu = (struct virtgpu *)renderer;
+    struct virtgpu_bo *bo = NULL;
++   bool existing = false;
+ 
+    VIOGPU_RES_INFO_REQ res_info = {};
+ 
+    mtx_lock(&gpu->win32_handle_import_mutex);
+ 
     // TODO: virtgpu_ioctl_open_resource_from_nthandle
-    assert(is_kmt);
+-   assert(is_kmt);
++   if (!is_kmt) {
++      mtx_unlock(&gpu->win32_handle_import_mutex);
++      return VK_ERROR_INVALID_EXTERNAL_HANDLE;
++   }
  
 -   D3DKMT_HANDLE alloc, kmt_local,
 +   D3DKMT_HANDLE alloc = 0, kmt_local = 0,
        kmt_global = (D3DKMT_HANDLE)(uintptr_t)handle;
++   uint64_t open_cookie = 0;
  
     const VkD3DDDIOpenResource *d3d_open =
-@@ -1545,12 +2185,24 @@ virtgpu_bo_create_from_handle(struct vn_renderer *renderer,
+       vk_find_struct_const(alloc_info, D3DDDI_OPEN_RESOURCE);
+ 
     NTSTATUS status =
-       virtgpu_ioctl_open_resource(gpu, kmt_global, &alloc, &kmt_local, &res_info, d3d_open);
+-      virtgpu_ioctl_open_resource(gpu, kmt_global, &alloc, &kmt_local, &res_info, d3d_open);
++      virtgpu_ioctl_open_resource(gpu, kmt_global, &alloc, &kmt_local, &res_info, &open_cookie, d3d_open);
     if (!NT_SUCCESS(status)) {
 -      vn_log(gpu->instance, "failed to open resource: 0x%lx", status);
 -      return VK_ERROR_DEVICE_LOST;
 +      status = virtgpu_ioctl_import_shared_fallback(gpu, kmt_global, &alloc,
 +                                                    &kmt_local, &res_info);
++      open_cookie = 0;
 +      if (!NT_SUCCESS(status)) {
 +         vn_log(gpu->instance, "failed to open resource: 0x%lx", status);
 +         mtx_unlock(&gpu->win32_handle_import_mutex);
@@ -4129,7 +5297,62 @@ index 0acb349..0628741 100644
     bo = util_sparse_array_get(&gpu->bo_array, alloc);
  
     /* Upon import, blob_flags is not passed to the kernel and is only for
-@@ -1655,8 +2307,15 @@ virtgpu_bo_create_from_device_memory(
+@@ -1595,7 +2686,18 @@ virtgpu_bo_create_from_handle(struct vn_renderer *renderer,
+    /* we check bo->alloc instead of bo->refcount because bo->refcount
+     * might only be memset to 0 and is not considered initialized in theory
+     */
+-   if (bo->alloc == alloc) {
++   existing = (bo->alloc == alloc);
++   /* audit H-5: the KMD RES_INFO escape returned the caller-process mapping
++    * of this mappable shared blob in res_info.UserVa.  Keep it (and the
++    * creator's lookup cookie needed to release it) so virtgpu_bo_map uses
++    * the shared BAR window instead of falling back to D3DKMTLock, which
++    * hands out system staging pages under GpuMmu. */
++   void *kmd_va = NULL;
++   uint64_t cookie = open_cookie;
++   if (mmap_size && res_info.UserVa)
++      kmd_va = (void *)(uintptr_t)res_info.UserVa;
++
++   if (existing) {
+       if (bo->base.mmap_size < mmap_size) {
+          vn_log(gpu->instance,
+                 "NT/KMT handle import failed: bo->base.mmap_size(%zu) < "
+@@ -1610,6 +2712,11 @@ virtgpu_bo_create_from_handle(struct vn_renderer *renderer,
+                 blob_flags, bo->blob_flags);
+          goto fail;
+       }
++      if (!bo->kmd_va && kmd_va) {
++         bo->kmd_va = kmd_va;
++         bo->cookie = cookie;
++         virtgpu_va_guard_add(gpu, &bo->guard, kmd_va, mmap_size);
++      }
+ 
+       /* we can't use vn_renderer_bo_ref as the refcount may drop to 0
+        * temporarily before virtgpu_bo_destroy grabs the lock
+@@ -1624,7 +2731,11 @@ virtgpu_bo_create_from_handle(struct vn_renderer *renderer,
+          },
+          .alloc = alloc,
+          .blob_flags = blob_flags,
++         .kmd_va = kmd_va,
++         .cookie = cookie,
+       };
++      if (kmd_va)
++         virtgpu_va_guard_add(gpu, &bo->guard, kmd_va, mmap_size);
+    }
+    if (gpu->ddicb != NULL) {
+       bo->h = handle;
+@@ -1640,6 +2751,10 @@ virtgpu_bo_create_from_handle(struct vn_renderer *renderer,
+    return VK_SUCCESS;
+ 
+ fail:
++   /* audit H-3: the open/import above succeeded; close it on the failure
++    * paths instead of leaking the KMD allocation/resource. */
++   if (!existing && alloc && kmt_local)
++      virtgpu_ioctl_resource_destroy_blob(gpu, alloc, kmt_local, NULL);
+    mtx_unlock(&gpu->win32_handle_import_mutex);
+    return VK_ERROR_INVALID_EXTERNAL_HANDLE;
+ }
+@@ -1655,8 +2770,15 @@ virtgpu_bo_create_from_device_memory(
     struct vn_renderer_bo **out_bo)
  {
     struct virtgpu *gpu = (struct virtgpu *)renderer;
@@ -4146,7 +5369,7 @@ index 0acb349..0628741 100644
  
     uint32_t res_id;
  
-@@ -1668,9 +2327,11 @@ virtgpu_bo_create_from_device_memory(
+@@ -1668,9 +2790,11 @@ virtgpu_bo_create_from_device_memory(
     }
  
     D3DKMT_HANDLE alloc, kmt_local, kmt_global;
@@ -4159,7 +5382,7 @@ index 0acb349..0628741 100644
     if (!NT_SUCCESS(status)) {
        vn_log(gpu->instance,
               "RESOURCE_CREATE_BLOB failed: type=%u, flags=%u, size=%zu, "
-@@ -1692,6 +2353,7 @@ virtgpu_bo_create_from_device_memory(
+@@ -1692,6 +2816,7 @@ virtgpu_bo_create_from_device_memory(
           .DataLength = sizeof(res_info.ResourceInfo),
           .ResourceInfo = {
              .ResHandle = alloc,
@@ -4167,7 +5390,7 @@ index 0acb349..0628741 100644
           },
        };
  
-@@ -1725,7 +2387,10 @@ virtgpu_bo_create_from_device_memory(
+@@ -1725,7 +2850,10 @@ virtgpu_bo_create_from_device_memory(
        },
        .alloc = alloc,
        .blob_flags = blob_flags,
@@ -4178,28 +5401,196 @@ index 0acb349..0628741 100644
  
     if (gpu->ddicb != NULL) {
        bo->h = h;
-@@ -1770,7 +2435,9 @@ virtgpu_bo_map(struct vn_renderer *renderer,
+@@ -1770,15 +2898,145 @@ virtgpu_bo_map(struct vn_renderer *renderer,
     const bool mappable = bo->blob_flags & VIOGPU_BLOB_FLAG_USE_MAPPABLE;
  
     /* not thread-safe but is fine */
 -   if (!bo->base.mmap_ptr && mappable) {
+-      NTSTATUS status =
+-         virtgpu_ioctl_lock(gpu, bo->alloc, &bo->base.mmap_ptr);
+-      if (!NT_SUCCESS(status)) {
+-         vn_log(gpu->instance, "failed to map blob resource: 0x%lx", status);
++   mtx_lock(&gpu->win32_handle_import_mutex);
 +   if (!bo->base.mmap_ptr && mappable && bo->kmd_va) {
 +      bo->base.mmap_ptr = bo->kmd_va;
 +   } else if (!bo->base.mmap_ptr && mappable) {
-       NTSTATUS status =
-          virtgpu_ioctl_lock(gpu, bo->alloc, &bo->base.mmap_ptr);
-       if (!NT_SUCCESS(status)) {
-@@ -1801,6 +2468,31 @@ virtgpu_bo_export_handle(struct vn_renderer *renderer,
-       return NULL /* TODO */;
++      /* audit H-5: under GpuMmu D3DKMTLock returns system staging pages, not
++       * the shared BAR window -- silently corrupting CPU mappings.  Fail the
++       * map instead when the KMD did not give us a UserVa. */
++      vn_log(gpu->instance, "failed to map blob resource: no KMD user VA");
++      mtx_unlock(&gpu->win32_handle_import_mutex);
++      return NULL;
++   }
++   void *ptr = bo->base.mmap_ptr;
++   mtx_unlock(&gpu->win32_handle_import_mutex);
++
++   return ptr;
++}
++
++/* vgpu: exported KMT global handle -> Venus blob host res_id/size map.
++ *
++ * The Triton UMD (vgpu_d3d11.dll) registers shared textures with the KMD
++ * via tritonSharedBridgeExportBlob(), which resolves the D3DKMT global
++ * share handle that vkGetMemoryWin32HandleKHR just minted here back to
++ * the blob's host res_id.  After an RDP display-mode transition dxgkrnl
++ * answers D3DKMTQueryResourceInfo for these handles with 0xc000000d and
++ * the KMD's RES_RESOLVE_SHARED escape can only match allocations that
++ * already exist, so the exporter would fail to register (shared textures
++ * then stay process-local and XAML/DComp crashes with E_INVALIDARG).
++ * The handle was exported by this very process a moment earlier, so
++ * remember (handle -> res_id, size) here and let the UMD ask. */
++#define VGPU_EXPORT_HANDLE_MAP_SIZE 256
++
++BOOL WINAPI
++vn_vgpu_export_handle_info(D3DKMT_HANDLE handle, uint32_t *res_id, uint64_t *size);
++
++static struct {
++   volatile LONG initialized;
++   mtx_t lock;
++   uint32_t next;
++   struct {
++      D3DKMT_HANDLE handle;
++      uint32_t res_id;
++      uint64_t size;
++   } entries[VGPU_EXPORT_HANDLE_MAP_SIZE];
++} vgpu_export_handle_map;
++
++static void
++vgpu_export_handle_map_ensure_init(void)
++{
++   if (vgpu_export_handle_map.initialized == 2)
++      return;
++   if (InterlockedCompareExchange(&vgpu_export_handle_map.initialized, 1, 0) == 0) {
++      mtx_init(&vgpu_export_handle_map.lock, mtx_plain);
++      InterlockedExchange(&vgpu_export_handle_map.initialized, 2);
++   } else {
++      while (vgpu_export_handle_map.initialized != 2)
++         Sleep(0);
++   }
++}
++
++static bool
++virtgpu_bo_res_info(struct virtgpu *gpu, struct virtgpu_bo *bo,
++                    uint32_t *res_id, uint64_t *size)
++{
++   VIOGPU_ESCAPE res_info = {
++      .Type = VIOGPU_RES_INFO,
++      .DataLength = sizeof(res_info.ResourceInfo),
++      .ResourceInfo = {
++         .ResHandle = bo->alloc,
++         .LookupCookie = bo->cookie,
++      },
++   };
++   NTSTATUS status = virtgpu_ioctl_escape(gpu, &res_info);
++   if (NT_SUCCESS(status) && res_info.ResourceInfo.Id && res_info.ResourceInfo.Size) {
++      *res_id = res_info.ResourceInfo.Id;
++      *size = res_info.ResourceInfo.Size;
++      return true;
++   }
++   if (bo->base.res_id && bo->base.mmap_size) {
++      *res_id = bo->base.res_id;
++      *size = bo->base.mmap_size;
++      return true;
++   }
++   return false;
++}
++
++static void
++vgpu_export_handle_register(D3DKMT_HANDLE handle, uint32_t res_id, uint64_t size)
++{
++   if (!handle || !res_id || !size)
++      return;
++   vgpu_export_handle_map_ensure_init();
++   mtx_lock(&vgpu_export_handle_map.lock);
++   const uint32_t idx = vgpu_export_handle_map.next++ % VGPU_EXPORT_HANDLE_MAP_SIZE;
++   vgpu_export_handle_map.entries[idx].handle = handle;
++   vgpu_export_handle_map.entries[idx].res_id = res_id;
++   vgpu_export_handle_map.entries[idx].size = size;
++   mtx_unlock(&vgpu_export_handle_map.lock);
++}
++
++BOOL WINAPI
++vn_vgpu_export_handle_info(D3DKMT_HANDLE handle, uint32_t *res_id, uint64_t *size)
++{
++   if (!handle || !res_id || !size)
++      return FALSE;
++   vgpu_export_handle_map_ensure_init();
++   BOOL found = FALSE;
++   mtx_lock(&vgpu_export_handle_map.lock);
++   const uint32_t end = vgpu_export_handle_map.next;
++   const uint32_t count = end < VGPU_EXPORT_HANDLE_MAP_SIZE ? end : VGPU_EXPORT_HANDLE_MAP_SIZE;
++   for (uint32_t i = 0; i < count; i++) {
++      const uint32_t idx = (end - 1 - i) % VGPU_EXPORT_HANDLE_MAP_SIZE;
++      if (vgpu_export_handle_map.entries[idx].handle == handle) {
++         *res_id = vgpu_export_handle_map.entries[idx].res_id;
++         *size = vgpu_export_handle_map.entries[idx].size;
++         found = TRUE;
++         break;
+       }
+    }
++   mtx_unlock(&vgpu_export_handle_map.lock);
++   return found;
++}
+ 
+-   return bo->base.mmap_ptr;
++/* audit L-6: drop a destroyed blob's entries so a reused handle value cannot
++ * resolve to the old res_id/size before the new export is registered. */
++static void
++vgpu_export_handle_remove_res(uint32_t res_id)
++{
++   if (!res_id)
++      return;
++   vgpu_export_handle_map_ensure_init();
++   mtx_lock(&vgpu_export_handle_map.lock);
++   for (uint32_t i = 0; i < VGPU_EXPORT_HANDLE_MAP_SIZE; i++) {
++      if (vgpu_export_handle_map.entries[i].res_id == res_id) {
++         vgpu_export_handle_map.entries[i].handle = 0;
++         vgpu_export_handle_map.entries[i].res_id = 0;
++         vgpu_export_handle_map.entries[i].size = 0;
++      }
++   }
++   mtx_unlock(&vgpu_export_handle_map.lock);
  }
  
-+/* Private blobs have no importers to retain this view. Retire it while
-+ * still in the mapping process: a later VidMm destruction on a System
-+ * worker must conservatively reserve any surviving user view for device
-+ * loss recovery. A failed escape leaves cleanup to that destructor.
-+ * VIOGPU_RES_UNMAP_VIEW drops the view only; RES_RELEASE_WINDOW would also
-+ * wait for the host to unmap the blob, once per destroy on the app's thread
-+ * (GravityMark OpenGL -6.5 %). */
+ static void *
+@@ -1789,16 +3047,54 @@ virtgpu_bo_export_handle(struct vn_renderer *renderer,
+    struct virtgpu *gpu = (struct virtgpu *)renderer;
+    struct virtgpu_bo *bo = (struct virtgpu_bo *)_bo;
+    const bool shareable = bo->blob_flags & VIOGPU_BLOB_FLAG_USE_SHAREABLE;
++   void *handle = NULL;
+ 
+    if (is_kmt && gpu->ddicb != NULL)
+       /* Special hack for DXGI DDI */
+-      return (void *)(uintptr_t)bo->alloc;
++      handle = (void *)(uintptr_t)bo->alloc;
+    else if (!shareable)
+       return NULL;
+    else if (is_kmt && gpu->ddicb == NULL)
+-      return (void *)(uintptr_t)bo->kmt.global;
++      handle = (void *)(uintptr_t)bo->kmt.global;
+    else
+       return NULL /* TODO */;
++
++   /* vgpu: remember the blob's host res_id/size for the Triton shared
++    * bridge (see the map comment above). */
++   uint32_t res_id = 0;
++   uint64_t size = 0;
++   if (virtgpu_bo_res_info(gpu, bo, &res_id, &size))
++      vgpu_export_handle_register((D3DKMT_HANDLE)(uintptr_t)handle, res_id, size);
++
++   return handle;
++}
++
++/* Retire this process's user view while it is still the mapping process:
++ * a later VidMm destruction (device removal, adapter stop) must conservatively
++ * reserve any surviving user view for device loss recovery, so leaving a
++ * view behind after the UMD has dropped the bo would leak a reserved VA for
++ * the life of the process.  This applies to shareable blobs as well: the
++ * escape is view-only and removes only the caller's mapping node, so other
++ * processes' views of the same blob stay intact.  A failed escape leaves
++ * cleanup to the allocation destructor. VIOGPU_RES_UNMAP_VIEW drops the view
++ * only; RES_RELEASE_WINDOW would also wait for the host to unmap the blob,
++ * once per destroy on the app's thread (GravityMark OpenGL -6.5 %). */
 +static void
 +virtgpu_release_private_window(struct virtgpu *gpu, D3DKMT_HANDLE alloc,
 +                               uint64_t cookie)
@@ -4216,18 +5607,17 @@ index 0acb349..0628741 100644
 +   static uint32_t failures;
 +   if (!NT_SUCCESS(status) && p_atomic_inc_return(&failures) <= 4)
 +      vn_log(gpu->instance, "release private window failed: 0x%lx", status);
-+}
-+
+ }
+ 
  static bool
- virtgpu_bo_destroy(struct vn_renderer *renderer, struct vn_renderer_bo *_bo)
- {
-@@ -1817,9 +2509,12 @@ virtgpu_bo_destroy(struct vn_renderer *renderer, struct vn_renderer_bo *_bo)
+@@ -1817,9 +3113,13 @@ virtgpu_bo_destroy(struct vn_renderer *renderer, struct vn_renderer_bo *_bo)
        return false;
     }
  
 -   if (bo->base.mmap_ptr) {
 +   virtgpu_va_guard_remove(&bo->guard);
-+   if (bo->kmd_va && bo->cookie && !(bo->blob_flags & VIOGPU_BLOB_FLAG_USE_SHAREABLE))
++   vgpu_export_handle_remove_res(bo->base.res_id);
++   if (bo->kmd_va)
 +      virtgpu_release_private_window(gpu, bo->alloc, bo->cookie);
 +   if (bo->base.mmap_ptr && !bo->kmd_va) {
        virtgpu_ioctl_unlock(gpu, bo->alloc);
@@ -4236,7 +5626,7 @@ index 0acb349..0628741 100644
     }
  
     /* Set alloc and res to 0 to indicate that the bo is invalid. Must be set
-@@ -1981,8 +2676,13 @@ virtgpu_shmem_destroy_now(struct vn_renderer *renderer,
+@@ -1981,8 +3281,13 @@ virtgpu_shmem_destroy_now(struct vn_renderer *renderer,
     struct virtgpu *gpu = (struct virtgpu *)renderer;
     struct virtgpu_shmem *shmem = (struct virtgpu_shmem *)_shmem;
  
@@ -4252,7 +5642,7 @@ index 0acb349..0628741 100644
     virtgpu_ioctl_resource_destroy_blob(gpu, shmem->alloc, shmem->kmt,
                                         shmem->h);
  }
-@@ -2015,14 +2715,19 @@ virtgpu_shmem_create(struct vn_renderer *renderer, size_t size)
+@@ -2015,14 +3320,21 @@ virtgpu_shmem_create(struct vn_renderer *renderer, size_t size)
     HANDLE h = NULL; /* This is a device allocation */
     D3DKMT_HANDLE alloc, kmt;
  
@@ -4265,6 +5655,8 @@ index 0acb349..0628741 100644
 +      &res_id, &alloc, &kmt, NULL, &h, &ptr, &cookie);
 +   if (!NT_SUCCESS(status)) {
 +      vn_log(gpu->instance, "vgpu: shmem create_blob(%zu) failed: 0x%lx", size, status);
++      if (status == (NTSTATUS)0xC00002B6L)
++         p_atomic_set(&gpu->base.lost, 1);
        return NULL;
 +   }
  
@@ -4276,7 +5668,7 @@ index 0acb349..0628741 100644
     if (!NT_SUCCESS(status)) {
        virtgpu_ioctl_resource_destroy_blob(gpu, alloc, kmt, h);
        vn_log(gpu->instance, "failed to map blob resource: 0x%lx", status);
-@@ -2039,7 +2744,11 @@ virtgpu_shmem_create(struct vn_renderer *renderer, size_t size)
+@@ -2039,7 +3351,11 @@ virtgpu_shmem_create(struct vn_renderer *renderer, size_t size)
           .mmap_ptr = ptr,
        },
        .alloc = alloc,
@@ -4288,7 +5680,7 @@ index 0acb349..0628741 100644
  
     if (gpu->ddicb != NULL) {
        shmem->h = h;
-@@ -2108,6 +2817,18 @@ virtgpu_init_renderer_info(struct virtgpu *gpu)
+@@ -2108,6 +3424,18 @@ virtgpu_init_renderer_info(struct virtgpu *gpu)
     assert(capset->supports_multiple_timelines);
     info->max_timeline_count = gpu->max_timeline_count;
  
@@ -4307,7 +5699,7 @@ index 0acb349..0628741 100644
     /* Use guest blob allocations from dedicated heap (Host visible memory) */
     //if (gpu->bo_blob_mem == VIOGPU_BLOB_MEM_HOST3D && capset->use_guest_vram)
     //   info->has_guest_vram = true;
-@@ -2167,9 +2888,16 @@ virtgpu_destroy(struct vn_renderer *renderer,
+@@ -2167,9 +3495,16 @@ virtgpu_destroy(struct vn_renderer *renderer,
     struct virtgpu *gpu = (struct virtgpu *)renderer;
  
     vn_renderer_shmem_cache_fini(&gpu->shmem_cache);
@@ -4324,7 +5716,7 @@ index 0acb349..0628741 100644
     if (gpu->d3dkmt.device)
        virtgpu_ioctl_destroy_device(gpu);
     if (gpu->d3dkmt.adapter)
-@@ -2179,6 +2907,7 @@ virtgpu_destroy(struct vn_renderer *renderer,
+@@ -2179,6 +3514,7 @@ virtgpu_destroy(struct vn_renderer *renderer,
  
     mtx_destroy(&gpu->win32_handle_import_mutex);
     mtx_destroy(&gpu->ctx.lock);
@@ -4332,7 +5724,7 @@ index 0acb349..0628741 100644
  
     util_sparse_array_finish(&gpu->shmem_array);
     util_sparse_array_finish(&gpu->bo_array);
-@@ -2199,6 +2928,7 @@ virtgpu_init(struct virtgpu *gpu, void *info)
+@@ -2199,6 +3535,7 @@ virtgpu_init(struct virtgpu *gpu, void *info)
     mtx_init(&gpu->win32_handle_import_mutex, mtx_plain);
  
     mtx_init(&gpu->ctx.lock, mtx_plain);
@@ -4340,7 +5732,7 @@ index 0acb349..0628741 100644
  
     VkResult result = virtgpu_open(gpu, info);
     if (result == VK_SUCCESS)
-@@ -2220,6 +2950,8 @@ virtgpu_init(struct virtgpu *gpu, void *info)
+@@ -2220,6 +3557,8 @@ virtgpu_init(struct virtgpu *gpu, void *info)
     gpu->base.ops.destroy = virtgpu_destroy;
     gpu->base.ops.submit = virtgpu_submit;
     gpu->base.ops.wait = virtgpu_wait;
@@ -4349,7 +5741,7 @@ index 0acb349..0628741 100644
  
     gpu->base.shmem_ops.create = virtgpu_shmem_create;
     gpu->base.shmem_ops.destroy = virtgpu_shmem_destroy;
-@@ -2274,3 +3006,50 @@ vn_renderer_create_virtgpu_win32(struct vn_instance *instance,
+@@ -2274,3 +3613,50 @@ vn_renderer_create_virtgpu_win32(struct vn_instance *instance,
  
     return VK_SUCCESS;
  }
@@ -4523,6 +5915,15 @@ index 71ff678..c0570fa 100644
         !VN_PERF(NO_ASYNC_PRESENT)) {
        struct vn_queue *queue = vn_queue_from_handle(_queue);
        return vn_wsi_present_async(dev, queue, pPresentInfo);
+diff --git a/src/vulkan/vulkan_api.def.in b/src/vulkan/vulkan_api.def.in
+index 678e4d9..ec30562 100644
+--- a/src/vulkan/vulkan_api.def.in
++++ b/src/vulkan/vulkan_api.def.in
+@@ -2,3 +2,4 @@
+ vk_icdNegotiateLoaderICDInterfaceVersion@4
+ vk_icdGetInstanceProcAddr@8
+ vk_icdGetPhysicalDeviceProcAddr@8
++vn_vgpu_export_handle_info@12
 diff --git a/src/vulkan/wsi/wsi_common.c b/src/vulkan/wsi/wsi_common.c
 index 10669f8..1a43a7e 100644
 --- a/src/vulkan/wsi/wsi_common.c

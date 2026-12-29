@@ -139,8 +139,12 @@ static VOID VioGpuReadDriverParameters(_In_ PUNICODE_STRING pRegistryPath)
  * VGPU_GUARD_OK_SECONDS.  A nonzero value at the next DriverEntry means the previous run never got there.
  * If Windows recorded a clean shutdown after that start (Control\Windows ShutdownTime, not written on a
  * bugcheck or reset), it was only a quick restart (Windows Update restarts twice in a row) and the driver
- * loads.  Otherwise the previous run crashed or hung: refuse to load (value becomes 2) so Windows falls back
- * to the basic display driver instead of crash-looping.  Values 1/2 from older builds count as not clean.
+ * loads.  Otherwise the previous run crashed or hung (or the host was reset/lost power before the guard
+ * cleared): refuse to load ONCE (value becomes 2) so Windows falls back to the basic display driver for
+ * that boot.  The 2 sentinel is not sticky: the next boot clears it and retries, so an unclean reset never
+ * leaves the driver permanently unloaded (previously a reset inside the first 45 s, or a reset while the
+ * sentinel was already 2, bricked the driver until a manual registry edit).  Values 1/2 from older builds
+ * are treated the same way.
  * Re-arm with: reg add HKLM\SYSTEM\CurrentControlSet\Services\VioGpu3D /v VgpuBootGuard /t REG_DWORD /d 0 /f */
 #define VGPU_GUARD_OK_SECONDS 45
 #define VGPU_GUARD_REFUSED 2
@@ -193,6 +197,29 @@ static void VgpuGuardWrite(ULONG64 v)
         return;
     }
     ZwSetValueKey(h, &n, 0, REG_QWORD, &v, sizeof(v));
+    ZwFlushKey(h);
+    ZwClose(h);
+}
+
+
+/* vgpu: FILETIME stamp of a rare DDI event in HKLM\\SOFTWARE\\vgpu\\<name>, so
+ * user mode can see from the host which path fired and when (last value wins). */
+static void VgpuStampEvent(PCWSTR name)
+{
+    UNICODE_STRING k, n;
+    /* ZwOpenKey/ZwFlushKey may only be called at PASSIVE_LEVEL. */
+    if (KeGetCurrentIrql() != PASSIVE_LEVEL)
+        return;
+    OBJECT_ATTRIBUTES oa;
+    HANDLE h;
+    LARGE_INTEGER now;
+    RtlInitUnicodeString(&k, L"\\Registry\\Machine\\SOFTWARE\\vgpu");
+    RtlInitUnicodeString(&n, (PWSTR)name);
+    InitializeObjectAttributes(&oa, &k, OBJ_KERNEL_HANDLE | OBJ_CASE_INSENSITIVE, NULL, NULL);
+    if (!NT_SUCCESS(ZwOpenKey(&h, KEY_SET_VALUE, &oa)))
+        return;
+    KeQuerySystemTime(&now);
+    ZwSetValueKey(h, &n, 0, REG_QWORD, &now, sizeof(now));
     ZwFlushKey(h);
     ZwClose(h);
 }
@@ -268,11 +295,21 @@ extern "C" NTSTATUS DriverEntry(_In_ DRIVER_OBJECT *pDriverObject, _In_ UNICODE_
                 DbgPrintEx(DPFLTR_IHVVIDEO_ID, DPFLTR_ERROR_LEVEL,
                            "vgpu: previous start ended in a clean shutdown before it became stable: loading\n");
             }
+            else if (guard <= VGPU_GUARD_REFUSED)
+            {
+                /* 1 = marker from old builds, 2 = the refusal written on the
+                 * previous boot.  A refusal has already happened once; retry
+                 * instead of refusing forever, so an unclean reset (which
+                 * leaves the sentinel behind with no ShutdownTime update)
+                 * recovers on the next boot by itself. */
+                DbgPrintEx(DPFLTR_IHVVIDEO_ID, DPFLTR_ERROR_LEVEL,
+                           "vgpu: stale boot-guard refusal marker %I64u: retrying\n", guard);
+            }
             else
             {
                 VgpuGuardWrite(VGPU_GUARD_REFUSED);
                 DbgPrintEx(DPFLTR_IHVVIDEO_ID, DPFLTR_ERROR_LEVEL,
-                           "vgpu: previous start never became stable (VgpuBootGuard=%I64u): refusing to load\n", guard);
+                           "vgpu: previous start never became stable (VgpuBootGuard=%I64u): refusing to load once\n", guard);
                 return STATUS_UNSUCCESSFUL;
             }
         }
@@ -469,6 +506,7 @@ VioGpu3DStartDevice(_In_ VOID *pDeviceContext,
 {
     PAGED_CODE();
     DbgPrint(TRACE_LEVEL_VERBOSE, ("<---> %s\n", __FUNCTION__));
+    VgpuStampEvent(L"EventStartDevice");
     VioGpuAdapter *pAdapter = VioGpuAdapter::FromHandle(pDeviceContext);
     VIOGPU_ASSERT_CHK(pAdapter != NULL);
 
@@ -485,6 +523,7 @@ VioGpu3DStopDevice(_In_ VOID *pDeviceContext)
 {
     PAGED_CODE();
     DbgPrint(TRACE_LEVEL_INFORMATION, ("<---> %s\n", __FUNCTION__));
+    VgpuStampEvent(L"EventStopDevice");
 
     VioGpuAdapter *pAdapter = VioGpuAdapter::FromHandle(pDeviceContext);
     VIOGPU_ASSERT_CHK(pAdapter != NULL);
@@ -1503,7 +1542,7 @@ APIENTRY
 VioGpu3DIsSupportedVidPn(_In_ CONST HANDLE hAdapter, _Inout_ DXGKARG_ISSUPPORTEDVIDPN *pIsSupportedVidPn)
 {
     PAGED_CODE();
-    DbgPrint(TRACE_LEVEL_VERBOSE, ("<---> %s\n", __FUNCTION__));
+    DbgPrint(TRACE_LEVEL_INFORMATION, ("<---> %s\n", __FUNCTION__));
 
     VioGpuAdapter *pAdapter = VioGpuAdapter::FromHandle(hAdapter);
     VIOGPU_ASSERT_CHK(pAdapter != NULL);
@@ -1522,7 +1561,7 @@ VioGpu3DRecommendFunctionalVidPn(_In_ CONST HANDLE hAdapter,
                                  _In_ CONST DXGKARG_RECOMMENDFUNCTIONALVIDPN *CONST pRecommendFunctionalVidPn)
 {
     PAGED_CODE();
-    DbgPrint(TRACE_LEVEL_VERBOSE, ("<---> %s\n", __FUNCTION__));
+    DbgPrint(TRACE_LEVEL_INFORMATION, ("<---> %s\n", __FUNCTION__));
 
     VioGpuAdapter *pAdapter = VioGpuAdapter::FromHandle(hAdapter);
     VIOGPU_ASSERT_CHK(pAdapter != NULL);
@@ -1541,7 +1580,7 @@ VioGpu3DRecommendVidPnTopology(_In_ CONST HANDLE hAdapter,
                                _In_ CONST DXGKARG_RECOMMENDVIDPNTOPOLOGY *CONST pRecommendVidPnTopology)
 {
     PAGED_CODE();
-    DbgPrint(TRACE_LEVEL_VERBOSE, ("<---> %s\n", __FUNCTION__));
+    DbgPrint(TRACE_LEVEL_INFORMATION, ("<---> %s\n", __FUNCTION__));
 
     VioGpuAdapter *pAdapter = VioGpuAdapter::FromHandle(hAdapter);
     VIOGPU_ASSERT_CHK(pAdapter != NULL);
@@ -1579,7 +1618,7 @@ VioGpu3DEnumVidPnCofuncModality(_In_ CONST HANDLE hAdapter,
                                 _In_ CONST DXGKARG_ENUMVIDPNCOFUNCMODALITY *CONST pEnumCofuncModality)
 {
     PAGED_CODE();
-    DbgPrint(TRACE_LEVEL_VERBOSE, ("<---> %s\n", __FUNCTION__));
+    DbgPrint(TRACE_LEVEL_INFORMATION, ("<---> %s\n", __FUNCTION__));
 
     VioGpuAdapter *pAdapter = VioGpuAdapter::FromHandle(hAdapter);
     VIOGPU_ASSERT_CHK(pAdapter != NULL);
@@ -1598,7 +1637,7 @@ VioGpu3DSetVidPnSourceVisibility(_In_ CONST HANDLE hAdapter,
                                  _In_ CONST DXGKARG_SETVIDPNSOURCEVISIBILITY *pSetVidPnSourceVisibility)
 {
     PAGED_CODE();
-    DbgPrint(TRACE_LEVEL_VERBOSE, ("<---> %s\n", __FUNCTION__));
+    DbgPrint(TRACE_LEVEL_INFORMATION, ("<---> %s\n", __FUNCTION__));
 
     VioGpuAdapter *pAdapter = VioGpuAdapter::FromHandle(hAdapter);
     VIOGPU_ASSERT_CHK(pAdapter != NULL);
@@ -1616,7 +1655,7 @@ APIENTRY
 VioGpu3DCommitVidPn(_In_ CONST HANDLE hAdapter, _In_ CONST DXGKARG_COMMITVIDPN *CONST pCommitVidPn)
 {
     PAGED_CODE();
-    DbgPrint(TRACE_LEVEL_VERBOSE, ("<---> %s\n", __FUNCTION__));
+    DbgPrint(TRACE_LEVEL_INFORMATION, ("<---> %s\n", __FUNCTION__));
 
     VioGpuAdapter *pAdapter = VioGpuAdapter::FromHandle(hAdapter);
     VIOGPU_ASSERT_CHK(pAdapter != NULL);
@@ -1624,9 +1663,15 @@ VioGpu3DCommitVidPn(_In_ CONST HANDLE hAdapter, _In_ CONST DXGKARG_COMMITVIDPN *
     if (!pAdapter->IsDriverActive())
     {
         VIOGPU_LOG_ASSERTION1("VIOGPU (%p) is being called when not active!", pAdapter);
+        VgpuStampEvent(L"FailCommitVidPn");
         return STATUS_UNSUCCESSFUL;
     }
-    return pAdapter->vidpn.CommitVidPn(pCommitVidPn);
+    NTSTATUS st = pAdapter->vidpn.CommitVidPn(pCommitVidPn);
+    if (!NT_SUCCESS(st))
+        VgpuStampEvent(L"FailCommitVidPn");
+    else
+        VgpuStampEvent(L"CallCommitVidPn");
+    return st;
 }
 
 NTSTATUS
@@ -1635,7 +1680,7 @@ VioGpu3DUpdateActiveVidPnPresentPath(_In_ CONST HANDLE hAdapter,
                                      _In_ CONST DXGKARG_UPDATEACTIVEVIDPNPRESENTPATH *CONST pUpdateActiveVidPnPresentPath)
 {
     PAGED_CODE();
-    DbgPrint(TRACE_LEVEL_VERBOSE, ("<---> %s\n", __FUNCTION__));
+    DbgPrint(TRACE_LEVEL_INFORMATION, ("<---> %s\n", __FUNCTION__));
 
     VioGpuAdapter *pAdapter = VioGpuAdapter::FromHandle(hAdapter);
     VIOGPU_ASSERT_CHK(pAdapter != NULL);
@@ -1653,7 +1698,7 @@ APIENTRY
 VioGpu3DQueryVidPnHWCapability(_In_ CONST HANDLE hAdapter, _Inout_ DXGKARG_QUERYVIDPNHWCAPABILITY *pVidPnHWCaps)
 {
     PAGED_CODE();
-    DbgPrint(TRACE_LEVEL_VERBOSE, ("<---> %s\n", __FUNCTION__));
+    DbgPrint(TRACE_LEVEL_INFORMATION, ("<---> %s\n", __FUNCTION__));
 
     VioGpuAdapter *pAdapter = VioGpuAdapter::FromHandle(hAdapter);
     VIOGPU_ASSERT_CHK(pAdapter != NULL);
@@ -1746,6 +1791,7 @@ NTSTATUS VioGpu3DSetVidPnSourceAddress(_In_ CONST HANDLE hAdapter,
 VOID VioGpu3DResetDevice(_In_ VOID *pDeviceContext)
 {
     DbgPrint(TRACE_LEVEL_VERBOSE, ("<---> %s\n", __FUNCTION__));
+    VgpuStampEvent(L"EventResetDevice");
 
     VioGpuAdapter *pAdapter = VioGpuAdapter::FromHandle(pDeviceContext);
     VIOGPU_ASSERT_CHK(pAdapter != NULL);
@@ -1762,7 +1808,7 @@ VioGpu3DSystemDisplayEnable(_In_ VOID *pDeviceContext,
                             _Out_ UINT *Height,
                             _Out_ D3DDDIFORMAT *ColorFormat)
 {
-    DbgPrint(TRACE_LEVEL_VERBOSE, ("<---> %s\n", __FUNCTION__));
+    DbgPrint(TRACE_LEVEL_INFORMATION, ("<---> %s\n", __FUNCTION__));
 
     VioGpuAdapter *pAdapter = VioGpuAdapter::FromHandle(pDeviceContext);
     VIOGPU_ASSERT_CHK(pAdapter != NULL);
@@ -1902,6 +1948,7 @@ NTSTATUS
 APIENTRY
 VioGpu3DDdiResetEngine(_In_ CONST HANDLE hAdapter, _Inout_ DXGKARG_RESETENGINE *pResetEngine)
 {
+    VgpuStampEvent(L"EventResetEngine");
     VioGpuAdapter *pAdapter = VioGpuAdapter::FromHandle(hAdapter);
     VIOGPU_ASSERT_CHK(pAdapter != NULL);
 
@@ -1976,6 +2023,7 @@ NTSTATUS
 APIENTRY
 VioGpu3DDdiResetFromTimeout(_In_ CONST HANDLE hAdapter)
 {
+    VgpuStampEvent(L"EventResetTimeout");
     VioGpuAdapter *adapter = VioGpuAdapter::FromHandle(hAdapter);
 
     if (adapter)
@@ -2005,6 +2053,8 @@ VioGpu3DDdiResetFromTimeout(_In_ CONST HANDLE hAdapter)
 #define RHEL_DEBUG_PORT  ((PUCHAR)0x3F8)
 #define TEMP_BUFFER_SIZE 256
 
+static KSPIN_LOCK g_serialPrintLock;
+
 void DebugPrintFuncSerial(CONST char *format, ...)
 {
     char buf[TEMP_BUFFER_SIZE];
@@ -2025,8 +2075,19 @@ void DebugPrintFuncSerial(CONST char *format, ...)
     }
     if (len)
     {
-        WRITE_PORT_BUFFER_UCHAR(RHEL_DEBUG_PORT, (PUCHAR)buf, (ULONG)len);
+        KIRQL irql;
+        KeAcquireSpinLock(&g_serialPrintLock, &irql);
+        /* Poll LSR THRE (bit 5) per byte so the 16550 FIFO never overflows and
+         * the host's /dev/pts/0 reader sees every character. */
+        for (size_t i = 0; i < len; i++)
+        {
+            for (ULONG spin = 0; spin < 200000; spin++)
+                if (READ_PORT_UCHAR(RHEL_DEBUG_PORT + 5) & 0x20)
+                    break;
+            WRITE_PORT_UCHAR(RHEL_DEBUG_PORT, (UCHAR)buf[i]);
+        }
         WRITE_PORT_UCHAR(RHEL_DEBUG_PORT, '\r');
+        KeReleaseSpinLock(&g_serialPrintLock, irql);
     }
     va_end(list);
 }

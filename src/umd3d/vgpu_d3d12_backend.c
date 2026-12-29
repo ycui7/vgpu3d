@@ -119,7 +119,7 @@ vgpu_blt12_unref(struct vgpu_blt12 *b)
    for (UINT i = 0; i < VGPU_BLT_SOURCE_RING; i++) {
       if (b->readback[i])
          ID3D12Resource_Release(b->readback[i]);
-      triton12DeallocateKM(b->dev, &b->coherent[i]);
+      triton12DeallocateKM(b->dev, NULL, &b->coherent[i]);
    }
    HeapFree(GetProcessHeap(), 0, b);
 }
@@ -188,7 +188,7 @@ vgpu_blt12_coherent_alloc(PTRITON12_DEVICE dev, UINT width, UINT height)
    if (FAILED(hr)) {
       TR_LOG("12.Blt: coherent alloc 0x%x %ux%u: residency/GPU VA failed 0x%08lx", h, width, height,
              (unsigned long)hr);
-      triton12DeallocateKM(dev, &h);
+      triton12DeallocateKM(dev, NULL, &h);
       return 0;
    }
    return h;

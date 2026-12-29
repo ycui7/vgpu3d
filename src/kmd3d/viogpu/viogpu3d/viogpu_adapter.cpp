@@ -484,6 +484,7 @@ VioGpuAdapter::VioGpuAdapter(_In_ DEVICE_OBJECT *pPhysicalDeviceObject)
     InitializeListHead(&m_PendingCreateList);
     InitializeListHead(&m_KmtMapList);
     InitializeListHead(&m_CookieMapList);
+    InitializeListHead(&m_OwnerResList);
     KeInitializeSpinLock(&m_GateLock);
     InitializeListHead(&m_GateList);
     InitializeListHead(&m_PresentWaitList);
@@ -508,7 +509,7 @@ VioGpuAdapter::~VioGpuAdapter(void)
     // DPC already in flight has finished touching the adapter.
     KeCancelTimer(&m_GateExpiryTimer);
     KeFlushQueuedDpcs();
-    VioGpuAdapterClose();
+    VioGpuAdapterClose(TRUE);
     HWClose();
     ExDeleteNPagedLookasideList(&m_PresentFenceLookaside);
 
@@ -550,6 +551,55 @@ VioGpuAdapter::~VioGpuAdapter(void)
         delete d;
     }
     MFenceMapRelease();
+
+    // audit M-8: drain the adapter's allocation maps on teardown.  Normally
+    // each allocation destructor unlinks its own nodes, but a leaked
+    // allocation (stale CloseEntry or a deferred release still queued at
+    // RemoveDevice) would otherwise leave pool nodes pointing at freed
+    // allocations and leak them for the boot.
+    {
+        LIST_ENTRY reap;
+        InitializeListHead(&reap);
+        KIRQL irql;
+        KeAcquireSpinLock(&m_PendingCreateLock, &irql);
+        while (!IsListEmpty(&m_PendingCreateList))
+        {
+            LIST_ENTRY *e = RemoveHeadList(&m_PendingCreateList);
+            VioGpuAllocation *a = CONTAINING_RECORD(e, VioGpuAllocation, m_PendingCreateEntry);
+            a->m_PendingCreateThread = NULL;
+            DbgPrint(TRACE_LEVEL_WARNING, ("%s leaked pending-create entry alloc=%p res_id=%u\n",
+                                           __FUNCTION__, a, a->GetId()));
+        }
+        while (!IsListEmpty(&m_KmtMapList))
+        {
+            LIST_ENTRY *e = RemoveHeadList(&m_KmtMapList);
+            ALLOC_MAP_ENTRY *n = CONTAINING_RECORD(e, ALLOC_MAP_ENTRY, entry);
+            DbgPrint(TRACE_LEVEL_WARNING, ("%s leaked KMT-map node key=%x alloc=%p\n",
+                                           __FUNCTION__, n->key, n->allocation));
+            InsertTailList(&reap, e);
+        }
+        while (!IsListEmpty(&m_CookieMapList))
+        {
+            LIST_ENTRY *e = RemoveHeadList(&m_CookieMapList);
+            ALLOC_MAP_ENTRY *n = CONTAINING_RECORD(e, ALLOC_MAP_ENTRY, entry);
+            DbgPrint(TRACE_LEVEL_WARNING, ("%s leaked cookie-map node key=%llx alloc=%p\n",
+                                           __FUNCTION__, n->key, n->allocation));
+            InsertTailList(&reap, e);
+        }
+        while (!IsListEmpty(&m_OwnerResList))
+        {
+            LIST_ENTRY *e = RemoveHeadList(&m_OwnerResList);
+            ALLOC_MAP_ENTRY *n = CONTAINING_RECORD(e, ALLOC_MAP_ENTRY, entry);
+            DbgPrint(TRACE_LEVEL_WARNING, ("%s leaked owner-res node key=%llu alloc=%p\n",
+                                           __FUNCTION__, n->key, n->allocation));
+            InsertTailList(&reap, e);
+        }
+        KeReleaseSpinLock(&m_PendingCreateLock, irql);
+        while (!IsListEmpty(&reap))
+        {
+            ExFreePoolWithTag(CONTAINING_RECORD(RemoveHeadList(&reap), ALLOC_MAP_ENTRY, entry), VIOGPUTAG);
+        }
+    }
     m_Id = 0;
 }
 
@@ -2743,12 +2793,7 @@ VOID VioGpuAdapter::DpcRoutine(VOID)
                     DbgPrint(TRACE_LEVEL_ERROR,
                              ("<--> %s pvbuf=%p has no resp_buf for cmd_type=0x%x\n",
                               __FUNCTION__, pvbuf, pcmd ? pcmd->type : 0));
-                    if (pvbuf->complete_cb != NULL &&
-                        InterlockedExchange(&pvbuf->complete_fired, 1) == 0)
-                    {
-                        pvbuf->complete_cb(pvbuf->complete_ctx, pvbuf->buf, NULL);
-                    }
-                    if (pvbuf->auto_release)
+                    if (VioGpuCompleteBuffer(pvbuf, TRUE))
                     {
                         ctrlQueue.ReleaseBuffer(pvbuf);
                     }
@@ -2803,12 +2848,7 @@ VOID VioGpuAdapter::DpcRoutine(VOID)
                               resp->ctx_id,
                               pcmd->type));
                 }
-                if (pvbuf->complete_cb != NULL &&
-                    InterlockedExchange(&pvbuf->complete_fired, 1) == 0)
-                {
-                    pvbuf->complete_cb(pvbuf->complete_ctx, pvbuf->buf, pvbuf->resp_buf);
-                }
-                if (pvbuf->auto_release)
+                if (VioGpuCompleteBuffer(pvbuf))
                 {
                     ctrlQueue.ReleaseBuffer(pvbuf);
                 }
@@ -3236,7 +3276,7 @@ NTSTATUS VioGpuAdapter::VioGpuAdapterInit()
     return status;
 }
 
-void VioGpuAdapter::VioGpuAdapterClose()
+void VioGpuAdapter::VioGpuAdapterClose(BOOLEAN removing)
 {
     PAGED_CODE();
     DbgPrint(TRACE_LEVEL_FATAL, ("---> %s\n", __FUNCTION__));
@@ -3251,7 +3291,7 @@ void VioGpuAdapter::VioGpuAdapterClose()
         // leaves the renderer unable to create contexts until QEMU restarts.
         {
             PGPU_VBUFFER drain = NULL;
-            if (ctrlQueue.AskDisplayInfo(&drain))
+            if (ctrlQueue.AskDisplayInfo(&drain, removing))
             {
                 ctrlQueue.ReleaseBuffer(drain);
             }
@@ -3276,6 +3316,8 @@ void VioGpuAdapter::VioGpuAdapterClose()
                 return TRUE;
             },
             this, 0, &syncRet);
+        // The drain can wake us while its completion DPC is still walking the queues.
+        KeFlushQueuedDpcs();
         virtio_device_reset(&m_VioDev);
         virtio_delete_queues(&m_VioDev);
         ctrlQueue.Close();
@@ -4206,7 +4248,12 @@ VioGpuAllocation *VioGpuAdapter::PendingCreatePop(VOID)
         {
             RemoveEntryList(e);
             a->m_PendingCreateThread = NULL;
-            found = a;
+            // audit L-5: return a referenced allocation to match the other
+            // lookup paths; the caller releases after Open.
+            if (a->TryAddRef())
+            {
+                found = a;
+            }
             break;
         }
     }
@@ -4250,13 +4297,14 @@ static VioGpuAdapter::ALLOC_MAP_ENTRY *AllocMapFind(LIST_ENTRY *head, ULONGLONG 
 // Move every node matching the predicate onto `reap` for the caller to free
 // outside the lock.
 static VOID AllocMapUnlink(LIST_ENTRY *head, LIST_ENTRY *reap, ULONGLONG key, BOOLEAN byKey,
-                           VioGpuAllocation *allocation)
+                           VioGpuAllocation *allocation, PEPROCESS process = NULL)
 {
     for (LIST_ENTRY *e = head->Flink; e != head;)
     {
         LIST_ENTRY *next = e->Flink;
         VioGpuAdapter::ALLOC_MAP_ENTRY *n = CONTAINING_RECORD(e, VioGpuAdapter::ALLOC_MAP_ENTRY, entry);
-        if ((byKey ? n->key == key : TRUE) && (allocation == NULL || n->allocation == allocation))
+        if ((byKey ? n->key == key : TRUE) && (allocation == NULL || n->allocation == allocation) &&
+            (process == NULL || n->process == process))
         {
             RemoveEntryList(e);
             InsertTailList(reap, e);
@@ -4273,7 +4321,7 @@ static VOID AllocMapReap(LIST_ENTRY *reap)
     }
 }
 
-VOID VioGpuAdapter::KmtMapInsert(D3DKMT_HANDLE handle, VioGpuAllocation *allocation)
+VOID VioGpuAdapter::KmtMapInsert(D3DKMT_HANDLE handle, VioGpuAllocation *allocation, PEPROCESS pProcess)
 {
     ALLOC_MAP_ENTRY *node = (ALLOC_MAP_ENTRY *)ExAllocatePoolZero(NonPagedPoolNx, sizeof(*node), VIOGPUTAG);
     if (node == NULL)
@@ -4283,16 +4331,20 @@ VOID VioGpuAdapter::KmtMapInsert(D3DKMT_HANDLE handle, VioGpuAllocation *allocat
     }
     node->key = handle;
     node->allocation = allocation;
+    node->process = pProcess;
     LIST_ENTRY reap;
     InitializeListHead(&reap);
     KIRQL irql;
     KeAcquireSpinLock(&m_PendingCreateLock, &irql);
     // dxgkrnl reuses handle values as soon as they are destroyed, while our
     // entry for the old allocation can outlive it (deferred teardown,
-    // create/destroy retry storms).  Any existing entry with this value is
-    // therefore stale: left in place, lookups resolve the dead binding and
-    // handle-keyed removal deletes the live one instead.
-    AllocMapUnlink(&m_KmtMapList, &reap, handle, TRUE, NULL);
+    // create/destroy retry storms).  Any existing entry with this value in
+    // the same process is therefore stale: left in place, lookups resolve the
+    // dead binding and handle-keyed removal deletes the live one instead.
+    // audit H-2: handle values are per-session; only displace same-process
+    // entries so another process's/session's binding survives.
+    AllocMapUnlink(&m_KmtMapList, &reap, handle, TRUE, NULL, pProcess);
+    node->process = pProcess ? pProcess : NULL;
     InsertTailList(&m_KmtMapList, &node->entry);
     KeReleaseSpinLock(&m_PendingCreateLock, irql);
     AllocMapReap(&reap);
@@ -4301,7 +4353,8 @@ VOID VioGpuAdapter::KmtMapInsert(D3DKMT_HANDLE handle, VioGpuAllocation *allocat
 VOID VioGpuAdapter::KmtMapRemove(D3DKMT_HANDLE handle, VioGpuAllocation *allocation)
 {
     // Match on both fields: a bare handle match can hit a newer allocation's
-    // binding after dxgkrnl reissued the handle value.
+    // binding after dxgkrnl reissued the handle value.  Process-agnostic on
+    // purpose: the binding belongs to the allocation being torn down.
     LIST_ENTRY reap;
     InitializeListHead(&reap);
     KIRQL irql;
@@ -4322,30 +4375,54 @@ VOID VioGpuAdapter::KmtMapRemoveByAllocation(VioGpuAllocation *allocation)
     AllocMapReap(&reap);
 }
 
-VioGpuAllocation *VioGpuAdapter::KmtMapLookup(D3DKMT_HANDLE handle)
+VioGpuAllocation *VioGpuAdapter::KmtMapLookup(D3DKMT_HANDLE handle, PEPROCESS pProcess)
 {
+    VioGpuAllocation *found = NULL;
     KIRQL irql;
     KeAcquireSpinLock(&m_PendingCreateLock, &irql);
-    ALLOC_MAP_ENTRY *n = AllocMapFind(&m_KmtMapList, handle);
-    VioGpuAllocation *found = n ? n->allocation : NULL;
+    for (LIST_ENTRY *e = m_KmtMapList.Flink; e != &m_KmtMapList; e = e->Flink)
+    {
+        ALLOC_MAP_ENTRY *n = CONTAINING_RECORD(e, ALLOC_MAP_ENTRY, entry);
+        // audit L-5: return a referenced allocation so a concurrent
+        // DestroyAllocation cannot free it between lookup and Open.
+        if (n->key == handle && (pProcess == NULL || n->process == pProcess) &&
+            n->allocation != NULL && n->allocation->TryAddRef())
+        {
+            found = n->allocation;
+            break;
+        }
+    }
     KeReleaseSpinLock(&m_PendingCreateLock, irql);
     return found;
 }
 
-VOID VioGpuAdapter::CookieMapInsert(ULONGLONG cookie, VioGpuAllocation *allocation)
+BOOLEAN VioGpuAdapter::CookieMapInsert(ULONGLONG cookie, VioGpuAllocation *allocation)
 {
     ALLOC_MAP_ENTRY *node = (ALLOC_MAP_ENTRY *)ExAllocatePoolZero(NonPagedPoolNx, sizeof(*node), VIOGPUTAG);
     if (node == NULL)
     {
         DbgPrint(TRACE_LEVEL_ERROR, ("%s OOM for cookie=%llx\n", __FUNCTION__, cookie));
-        return;
+        return FALSE;
     }
     node->key = cookie;
     node->allocation = allocation;
     KIRQL irql;
     KeAcquireSpinLock(&m_PendingCreateLock, &irql);
+    // audit H-1: reject a duplicate cookie belonging to another live
+    // allocation instead of appending a second entry that CookieMapLookup /
+    // EscapeAllocationRef can never distinguish.
+    ALLOC_MAP_ENTRY *dup = AllocMapFind(&m_CookieMapList, cookie);
+    if (dup != NULL && dup->allocation != allocation)
+    {
+        KeReleaseSpinLock(&m_PendingCreateLock, irql);
+        ExFreePoolWithTag(node, VIOGPUTAG);
+        DbgPrint(TRACE_LEVEL_ERROR, ("%s duplicate cookie=%llx existing=%p new=%p\n", __FUNCTION__,
+                                     cookie, dup->allocation, allocation));
+        return FALSE;
+    }
     InsertTailList(&m_CookieMapList, &node->entry);
     KeReleaseSpinLock(&m_PendingCreateLock, irql);
+    return TRUE;
 }
 
 VOID VioGpuAdapter::CookieMapRemoveByAllocation(VioGpuAllocation *allocation)
@@ -4361,10 +4438,15 @@ VOID VioGpuAdapter::CookieMapRemoveByAllocation(VioGpuAllocation *allocation)
 
 VioGpuAllocation *VioGpuAdapter::CookieMapLookup(ULONGLONG cookie)
 {
+    VioGpuAllocation *found = NULL;
     KIRQL irql;
     KeAcquireSpinLock(&m_PendingCreateLock, &irql);
     ALLOC_MAP_ENTRY *n = AllocMapFind(&m_CookieMapList, cookie);
-    VioGpuAllocation *found = n ? n->allocation : NULL;
+    // audit L-5: return a referenced allocation (caller releases after Open).
+    if (n != NULL && n->allocation != NULL && n->allocation->TryAddRef())
+    {
+        found = n->allocation;
+    }
     KeReleaseSpinLock(&m_PendingCreateLock, irql);
     return found;
 }
@@ -4468,6 +4550,62 @@ VioGpuAllocation *VioGpuAdapter::AllocationByResIdRef(UINT resId)
     return found;
 }
 
+VioGpuAllocation *VioGpuAdapter::OwnerAllocationByResIdRef(UINT resId)
+{
+    if (resId == 0)
+    {
+        return NULL;
+    }
+    VioGpuAllocation *found = NULL;
+    KIRQL irql;
+    KeAcquireSpinLock(&m_PendingCreateLock, &irql);
+    ALLOC_MAP_ENTRY *n = AllocMapFind(&m_OwnerResList, (ULONGLONG)resId);
+    if (n != NULL && n->allocation != NULL && n->allocation->TryAddRef())
+    {
+        found = n->allocation;
+    }
+    KeReleaseSpinLock(&m_PendingCreateLock, irql);
+    return found;
+}
+
+VOID VioGpuAdapter::OwnerResInsert(UINT resId, VioGpuAllocation *allocation)
+{
+    if (resId == 0 || allocation == NULL)
+    {
+        return;
+    }
+    ALLOC_MAP_ENTRY *node = (ALLOC_MAP_ENTRY *)ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(ALLOC_MAP_ENTRY), VIOGPUTAG);
+    if (node == NULL)
+    {
+        return;
+    }
+    node->key = (ULONGLONG)resId;
+    node->allocation = allocation;
+    LIST_ENTRY reap;
+    InitializeListHead(&reap);
+    KIRQL irql;
+    KeAcquireSpinLock(&m_PendingCreateLock, &irql);
+    AllocMapUnlink(&m_OwnerResList, &reap, (ULONGLONG)resId, TRUE, NULL);
+    InsertTailList(&m_OwnerResList, &node->entry);
+    KeReleaseSpinLock(&m_PendingCreateLock, irql);
+    AllocMapReap(&reap);
+}
+
+VOID VioGpuAdapter::OwnerResRemoveByAllocation(VioGpuAllocation *allocation)
+{
+    if (allocation == NULL)
+    {
+        return;
+    }
+    LIST_ENTRY reap;
+    InitializeListHead(&reap);
+    KIRQL irql;
+    KeAcquireSpinLock(&m_PendingCreateLock, &irql);
+    AllocMapUnlink(&m_OwnerResList, &reap, 0, FALSE, allocation);
+    KeReleaseSpinLock(&m_PendingCreateLock, irql);
+    AllocMapReap(&reap);
+}
+
 VioGpuAllocation *VioGpuAdapter::AllocationBySharedKmtForProcessRef(ULONG kmtGlobal, PEPROCESS pProcess)
 {
     PAGED_CODE();
@@ -4511,7 +4649,7 @@ VioGpuAllocation *VioGpuAdapter::AllocationBySharedKmtForProcessRef(ULONG kmtGlo
     return found;
 }
 
-VioGpuAllocation *VioGpuAdapter::AllocationFromHandle(D3DKMT_HANDLE handle)
+VioGpuAllocation *VioGpuAdapter::AllocationFromHandle(D3DKMT_HANDLE handle, PEPROCESS pProcess)
 {
     DXGKARGCB_GETHANDLEDATA getHandleData;
     getHandleData.hObject = handle;
@@ -4519,12 +4657,22 @@ VioGpuAllocation *VioGpuAdapter::AllocationFromHandle(D3DKMT_HANDLE handle)
     getHandleData.Flags.DeviceSpecific = 0;
     VOID *raw = m_DxgkInterface.DxgkCbGetHandleData(&getHandleData);
     VioGpuAllocation *allocation = VioGpuAllocation::FromHandle(raw);
+    if (allocation != NULL)
+    {
+        // audit L-5: return a referenced allocation (caller releases after Open).
+        if (!allocation->TryAddRef())
+        {
+            allocation = NULL;
+        }
+    }
     if (allocation == NULL)
     {
         // WDDM2: GetHandleData returns NULL for allocation handles (1.3
         // resolves the identical flow).  Fall back to the bindings learned
-        // at DxgkDdiOpenAllocation.
-        allocation = KmtMapLookup(handle);
+        // at DxgkDdiOpenAllocation, scoped to the calling process so a
+        // per-session handle value from another process cannot resolve here
+        // (audit H-2).  KmtMapLookup returns a referenced allocation too.
+        allocation = KmtMapLookup(handle, pProcess);
         if (allocation == NULL)
         {
             // Routine under WDDM2: VidMm-internal allocations (DMA pool
@@ -4569,10 +4717,15 @@ VioGpuAllocation *VioGpuAdapter::EscapeAllocationRef(ULONGLONG cookie, D3DKMT_HA
     }
 
     KeAcquireSpinLock(&m_PendingCreateLock, &irql);
-    ALLOC_MAP_ENTRY *n = AllocMapFind(&m_KmtMapList, handle);
-    if (n != NULL && n->allocation != NULL && n->allocation->TryAddRef())
+    PEPROCESS self = PsGetCurrentProcess();
+    for (LIST_ENTRY *e = m_KmtMapList.Flink; e != &m_KmtMapList; e = e->Flink)
     {
-        found = n->allocation;
+        ALLOC_MAP_ENTRY *n = CONTAINING_RECORD(e, ALLOC_MAP_ENTRY, entry);
+        if (n->key == handle && n->process == self && n->allocation != NULL && n->allocation->TryAddRef())
+        {
+            found = n->allocation;
+            break;
+        }
     }
     KeReleaseSpinLock(&m_PendingCreateLock, irql);
     return found;

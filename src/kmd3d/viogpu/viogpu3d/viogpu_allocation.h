@@ -119,6 +119,19 @@ class VioGpuAllocation final : public HandleBase<"VIOGALLO"_M, VioGpuAllocation>
         return !m_IsBlob || m_Blob.Created;
     }
 
+    // vgpu: the lookup cookie recorded at create (audit H-1); OpenAllocation
+    // verifies the resolved allocation actually carries the cookie the open
+    // presented.
+    inline ULONGLONG GetCookie() const
+    {
+        return m_Cookie;
+    }
+
+    inline void SetCookie(ULONGLONG cookie)
+    {
+        m_Cookie = cookie;
+    }
+
     inline BOOL IsMappable() const
     {
         return m_IsBlob && m_Blob.Created && (m_Blob.Options.blob_flags & VIOGPU_BLOB_FLAG_USE_MAPPABLE) != 0;
@@ -227,8 +240,11 @@ class VioGpuAllocation final : public HandleBase<"VIOGALLO"_M, VioGpuAllocation>
   protected:
     BOOL m_IsBlob;
     // Import allocation: m_Id is adopted (owned by another allocation), so
-    // the destructor must not DestroyResource it. See the import ctor.
+    // the destructor must not DestroyResource it.  m_OwnerAlloc holds a
+    // reference on the owning VioGpuAllocation so the host res_id cannot be
+    // RESOURCE_UNREF'd while any importer still references it.
     BOOL m_IsImport;
+    VioGpuAllocation *m_OwnerAlloc;
     // Flippable primary: the allocation is a VidPnSource scanout target and
     // VioGpuDevice::Present updates VioGpuVidPN's m_sourceRes when it sees
     // this allocation as the blt-present source.
@@ -260,6 +276,7 @@ class VioGpuAllocation final : public HandleBase<"VIOGALLO"_M, VioGpuAllocation>
         } m_Blob;
     };
     ULONGLONG m_Size;
+    ULONGLONG m_Cookie = 0; // vgpu: recorded lookup cookie (audit H-1)
 
     VioGpuAllocationLockGuard LockGuard() {
         return VioGpuAllocationLockGuard{this};
@@ -317,6 +334,7 @@ class VioGpuAllocation final : public HandleBase<"VIOGALLO"_M, VioGpuAllocation>
         PEPROCESS Process; // referenced (identity must outlive the entry)
         PMDL Mdl;
         PVOID UserVa;
+        ULONG Refs;        // vgpu: RES_INFO opens sharing this process mapping
     };
     struct
     {
@@ -327,6 +345,11 @@ class VioGpuAllocation final : public HandleBase<"VIOGALLO"_M, VioGpuAllocation>
 
   private:
     FAST_MUTEX m_Lock;
+    // audit M-4: serialises the blob window map/unmap/release escapes and the
+    // queued map/unmap paths against each other, WITHOUT being held across the
+    // synchronous host round-trips those escapes perform, so Close and
+    // DestroyAllocation (which take m_Lock) never block behind a stalled host.
+    KMUTEX m_EscapeLock;
 
     LinkedList<VioGpuDeviceAllocation> m_DeviceAllocations;
 

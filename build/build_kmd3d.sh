@@ -9,7 +9,7 @@ O=$R/out/kmd3d
 mkdir -p $O
 CONFIG=${1:-debug}
 DEFS="/DPOOL_NX_OPTIN=1 /DWINNT=1 /DNT_UP=1 /DVIOGPU_3D=1 /D_KERNEL_MODE=1 /D_AMD64_ /DAMD64"
-if [ "$CONFIG" = release ]; then DEFS="$DEFS /DNDEBUG /DDBG=0"; OPT="/O2"; else DEFS="$DEFS /DDBG=1 /DDBG_VERBOSE=1"; OPT="/O1"; fi
+if [ "$CONFIG" = release ]; then DEFS="$DEFS /DNDEBUG /DDBG=0"; OPT="/O2"; else DEFS="$DEFS /DDBG=1 /DDBG_VERBOSE=1 /DCOM_DEBUG"; OPT="/O1"; fi
 python3 -I $R/build/casefix_overlay.py $R/build/incfix $S $R/src/include >/dev/null
 INC="-imsvc $R/build/incfix -imsvc $R/build/stubs -imsvc $S/viogpu/common -imsvc $S/viogpu/shared -imsvc $S/viogpu/viogpu3d -imsvc $S/VirtIO -imsvc $S/VirtIO/windows -imsvc $S/VirtIO/linux -imsvc $S"
 CL="$T/cl.sh /c /kernel $OPT /Z7 /GS- /Zc:wchar_t /Gy $DEFS $INC"

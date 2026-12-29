@@ -123,6 +123,19 @@ npt_d3d11_create_device_internal(IDXGIAdapter *pAdapter,
    HRESULT hr = create(NULL, D3D_DRIVER_TYPE_HARDWARE, NULL, Flags, pFeatureLevels,
                        FeatureLevels, SDKVersion, ppDevice, pFeatureLevel,
                        ppImmediateContext);
+   /* vgpu: after an RDP device-removed transition DXVK's DxvkInstance singleton
+    * still holds the dead Venus instance on the first attempt; the failed
+    * vkCreateDevice marks it lost, so the next attempt builds a fresh Vulkan
+    * instance and renderer on a new WDDM device.  Retry here so the runtime
+    * sees a working device in the same D3D11CreateDevice call instead of
+    * looping on E_FAIL (which also crashes dwmcore). */
+   for (int attempt = 1; FAILED(hr) && attempt <= 4; attempt++) {
+      TR_LOG("vgpu: DXVK D3D11CreateDevice failed 0x%08lx, retry %d", hr, attempt);
+      Sleep(20);
+      hr = create(NULL, D3D_DRIVER_TYPE_HARDWARE, NULL, Flags, pFeatureLevels,
+                  FeatureLevels, SDKVersion, ppDevice, pFeatureLevel,
+                  ppImmediateContext);
+   }
    if (FAILED(hr))
       TR_LOG("vgpu: DXVK D3D11CreateDevice failed 0x%08lx", hr);
    return hr;
@@ -350,7 +363,74 @@ static struct {
    PFND3DKMT_OPENRESOURCE openResource;
    PFND3DKMT_DESTROYALLOCATION destroyAllocation;
    PFND3DKMT_ESCAPE escape;
+   PFND3DKMT_CREATEDEVICE createDevice;
+   PFND3DKMT_DESTROYDEVICE destroyDevice;
 } vgpu_kmt = { INIT_ONCE_STATIC_INIT };
+
+/* audit C-4: the process-global D3DKMT device/adapter are mutated by reopen
+ * and used by every shared-texture export; serialize all of it. */
+static SRWLOCK vgpu_kmt_lock = SRWLOCK_INIT;
+
+/* Re-enumerate the D3DKMT adapters and create a fresh device on the fresh
+ * vgpu adapter handle.  After an RDP session display transition dxgkrnl marks
+ * the adapter handle this process opened at init as removed (0xc00002b6 /
+ * 0xc000000d on every call); a handle from a new EnumAdapters2 works.
+ * Caller must hold vgpu_kmt_lock. */
+static bool
+vgpu_kmt_reopen(void)
+{
+   if (!vgpu_kmt.createDevice)
+      return false;
+   HMODULE gdi = GetModuleHandleA("gdi32.dll");
+   if (!gdi)
+      gdi = LoadLibraryA("gdi32.dll");
+   if (!gdi)
+      return false;
+   PFND3DKMT_ENUMADAPTERS2 enumAdapters2 = (void *)GetProcAddress(gdi, "D3DKMTEnumAdapters2");
+   PFND3DKMT_QUERYADAPTERINFO queryAdapterInfo = (void *)GetProcAddress(gdi, "D3DKMTQueryAdapterInfo");
+   PFND3DKMT_CLOSEADAPTER closeAdapter = (void *)GetProcAddress(gdi, "D3DKMTCloseAdapter");
+   if (!enumAdapters2 || !queryAdapterInfo)
+      return false;
+   D3DKMT_ADAPTERINFO infos[16];
+   D3DKMT_ENUMADAPTERS2 e = { .NumAdapters = 16, .pAdapters = infos };
+   if (!NT_SUCCESS(enumAdapters2(&e)))
+      return false; /* keep the old handles usable */
+   for (ULONG i = 0; i < e.NumAdapters; i++) {
+      VIOGPU_ADAPTERINFO ai = { 0 };
+      D3DKMT_QUERYADAPTERINFO q = {
+         .hAdapter = infos[i].hAdapter,
+         .Type = KMTQAITYPE_UMDRIVERPRIVATE,
+         .pPrivateDriverData = &ai,
+         .PrivateDriverDataSize = sizeof(ai),
+      };
+      if (NT_SUCCESS(queryAdapterInfo(&q)) && ai.IamVioGPU == VIOGPU_IAM) {
+         D3DKMT_CREATEDEVICE cd = { .hAdapter = infos[i].hAdapter };
+         if (NT_SUCCESS(vgpu_kmt.createDevice(&cd))) {
+            /* Only swap after the new device exists; destroy the old device
+             * and close the old adapter (leaked before, audit C-4). */
+            D3DKMT_HANDLE oldDevice = vgpu_kmt.device, oldAdapter = vgpu_kmt.adapter;
+            vgpu_kmt.adapter = infos[i].hAdapter;
+            vgpu_kmt.device = cd.hDevice;
+            if (oldDevice && vgpu_kmt.destroyDevice) {
+               D3DKMT_DESTROYDEVICE dd = { .hDevice = oldDevice };
+               vgpu_kmt.destroyDevice(&dd);
+            }
+            if (oldAdapter && closeAdapter && oldAdapter != infos[i].hAdapter) {
+               D3DKMT_CLOSEADAPTER ca = { .hAdapter = oldAdapter };
+               closeAdapter(&ca);
+            }
+            TR_LOG("vgpu: adapter re-enum ok hAdapter=0x%x hDevice=0x%x",
+                   infos[i].hAdapter, cd.hDevice);
+            return true;
+         }
+      }
+      D3DKMT_CLOSEADAPTER c = { .hAdapter = infos[i].hAdapter };
+      if (closeAdapter)
+         closeAdapter(&c);
+   }
+   TR_LOG("vgpu: adapter re-enum: no usable vgpu adapter");
+   return false;
+}
 
 static BOOL CALLBACK
 vgpu_kmt_init(PINIT_ONCE once, PVOID param, PVOID *ctx)
@@ -365,6 +445,8 @@ vgpu_kmt_init(PINIT_ONCE once, PVOID param, PVOID *ctx)
    PFND3DKMT_QUERYADAPTERINFO queryAdapterInfo = (void *)GetProcAddress(gdi, "D3DKMTQueryAdapterInfo");
    PFND3DKMT_CREATEDEVICE createDevice = (void *)GetProcAddress(gdi, "D3DKMTCreateDevice");
    PFND3DKMT_CLOSEADAPTER closeAdapter = (void *)GetProcAddress(gdi, "D3DKMTCloseAdapter");
+   vgpu_kmt.createDevice = createDevice;
+   vgpu_kmt.destroyDevice = (void *)GetProcAddress(gdi, "D3DKMTDestroyDevice");
    vgpu_kmt.queryResourceInfo = (void *)GetProcAddress(gdi, "D3DKMTQueryResourceInfo");
    vgpu_kmt.openResource = (void *)GetProcAddress(gdi, "D3DKMTOpenResource");
    vgpu_kmt.destroyAllocation = (void *)GetProcAddress(gdi, "D3DKMTDestroyAllocation");
@@ -402,20 +484,83 @@ vgpu_kmt_init(PINIT_ONCE once, PVOID param, PVOID *ctx)
    return TRUE;
 }
 
-/* global share handle -> KMD res_id and size, via a transient open */
+/* The Venus ICD (`vulkan_virtio.dll`, loaded in the same process by DXVK)
+ * knows the host res_id/size of every KMT share handle it exports.  After an
+ * RDP display-mode transition dxgkrnl refuses D3DKMTQueryResourceInfo for a
+ * fresh handle (0xc000000d even on a freshly enumerated adapter), so ask the
+ * exporter directly instead. */
 static bool
-vgpu_kmt_res_info(D3DKMT_HANDLE global, uint32_t *res_id, uint64_t *size)
+vgpu_venus_export_info(D3DKMT_HANDLE global, uint32_t *res_id, uint64_t *size)
+{
+   typedef BOOL(WINAPI *PFN_EXPORT_HANDLE_INFO)(D3DKMT_HANDLE, uint32_t *, uint64_t *);
+   HMODULE vk = GetModuleHandleA("vulkan_virtio.dll");
+   if (!vk)
+      vk = LoadLibraryA("vulkan_virtio.dll");
+   if (!vk)
+      return false;
+   PFN_EXPORT_HANDLE_INFO fn =
+      (PFN_EXPORT_HANDLE_INFO)(void *)GetProcAddress(vk, "vn_vgpu_export_handle_info");
+   if (!fn)
+      return false;
+   return fn(global, res_id, size) != 0;
+}
+
+/* global share handle -> KMD res_id and size, via a transient open.
+ * Caller must hold vgpu_kmt_lock (audit C-4). */
+static bool
+vgpu_kmt_res_info_locked(D3DKMT_HANDLE global, uint32_t *res_id, uint64_t *size)
 {
    InitOnceExecuteOnce(&vgpu_kmt.once, vgpu_kmt_init, NULL, NULL);
+   if (!vgpu_kmt.device) {
+      /* recover from a failed init/reopen instead of disabling this path for
+       * the rest of the process lifetime (audit C-4). */
+      if (!vgpu_kmt_reopen())
+         return false;
+   }
    if (!vgpu_kmt.device)
       return false;
 
    D3DKMT_QUERYRESOURCEINFO q = { .hDevice = vgpu_kmt.device, .hGlobalShare = global };
    NTSTATUS st = vgpu_kmt.queryResourceInfo(&q);
    if (!NT_SUCCESS(st) || q.NumAllocations < 1 || q.NumAllocations > 4) {
-      TR_LOG("vgpu: D3DKMTQueryResourceInfo(0x%x) failed 0x%lx n=%u", global, st,
-             q.NumAllocations);
+      if (vgpu_kmt_reopen()) {
+         q.hDevice = vgpu_kmt.device;
+         st = vgpu_kmt.queryResourceInfo(&q);
+         TR_LOG("vgpu: QRI(0x%x) after adapter re-enum -> 0x%lx n=%u", global, st, q.NumAllocations);
+      }
+      if (!NT_SUCCESS(st) || q.NumAllocations < 1 || q.NumAllocations > 4) {
+      if (vgpu_venus_export_info(global, res_id, size)) {
+         TR_LOG("vgpu: QRI(0x%x) failed 0x%lx; venus handle res_id=%u size=%llu", global, st,
+                *res_id, (unsigned long long)*size);
+         return true;
+      }
+      /* dxgkrnl stops resolving the global share handle for this process
+       * after an RDP session transition (0xc000000d).  The KMD can resolve it
+       * directly (RES_RESOLVE_SHARED): the exporting process already has this
+       * allocation open. */
+      VIOGPU_ESCAPE esc;
+      memset(&esc, 0, sizeof(esc));
+      esc.Type = VIOGPU_RES_RESOLVE_SHARED;
+      esc.DataLength = sizeof(esc.ResResolveShared);
+      esc.ResResolveShared.KmtGlobal = global;
+      D3DKMT_ESCAPE e = {
+         .hAdapter = vgpu_kmt.adapter,
+         .hDevice = vgpu_kmt.device,
+         .pPrivateDriverData = &esc,
+         .PrivateDriverDataSize = sizeof(esc),
+      };
+      NTSTATUS es = vgpu_kmt.escape(&e);
+      if (NT_SUCCESS(es) && esc.ResResolveShared.ResId && esc.ResResolveShared.Size) {
+         *res_id = esc.ResResolveShared.ResId;
+         *size = esc.ResResolveShared.Size;
+         TR_LOG("vgpu: QRI(0x%x) failed 0x%lx; escape resolve res_id=%u size=%llu", global, st,
+                *res_id, (unsigned long long)*size);
+         return true;
+      }
+      TR_LOG("vgpu: D3DKMTQueryResourceInfo(0x%x) failed 0x%lx n=%u (escape 0x%lx)", global, st,
+             q.NumAllocations, es);
       return false;
+      }
    }
 
    uint8_t drvdata[4][512];
@@ -477,6 +622,18 @@ vgpu_kmt_res_info(D3DKMT_HANDLE global, uint32_t *res_id, uint64_t *size)
 
    D3DKMT_DESTROYALLOCATION d = { .hDevice = vgpu_kmt.device, .hResource = o.hResource };
    vgpu_kmt.destroyAllocation(&d);
+   return ok;
+}
+
+static bool
+vgpu_kmt_res_info(D3DKMT_HANDLE global, uint32_t *res_id, uint64_t *size)
+{
+   /* audit C-4: serialize the whole QRI/OpenResource/Escape/DestroyAllocation
+    * sequence (and the reopen it may trigger) against every other thread's
+    * export. */
+   AcquireSRWLockExclusive(&vgpu_kmt_lock);
+   const bool ok = vgpu_kmt_res_info_locked(global, res_id, size);
+   ReleaseSRWLockExclusive(&vgpu_kmt_lock);
    return ok;
 }
 
@@ -596,7 +753,12 @@ tritonSharedBridgeOpenRes(void *pDeviceWrapper, uint32_t res_id,
    d.Usage = (D3D11_USAGE)desc->usage;
    d.BindFlags = desc->bind_flags;
    d.CPUAccessFlags = desc->cpu_access_flags;
-   d.MiscFlags = desc->misc_flags;
+   /* CreateTexture2DFromSharedHandle always imports a KMT handle and ORs in
+    * D3D11_RESOURCE_MISC_SHARED.  Strip SHARED_KEYEDMUTEX (illegal combined
+    * with MISC_SHARED in DXVK) and SHARED_NTHANDLE (which would force NT
+    * handle import on a KMT handle) so DWM can open XAML/DComp shared textures. */
+   d.MiscFlags = desc->misc_flags & ~(UINT)(D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX |
+                                            D3D11_RESOURCE_MISC_SHARED_NTHANDLE);
    d.TextureLayout = D3D11_TEXTURE_LAYOUT_UNDEFINED;
 
    ID3D11Texture2D *tex = NULL;
@@ -640,8 +802,6 @@ static struct {
    /* asynchronous path */
    bool async, async_failed;
    ID3D11Texture2D *ring[VGPU_FB_RING];
-   uint8_t *ptr[VGPU_FB_RING];
-   UINT pitch[VGPU_FB_RING];
    bool busy[VGPU_FB_RING];
    UINT dropped; /* queued frames replaced by a newer one */
    ID3D11Fence *fence;
@@ -657,6 +817,11 @@ static struct {
    volatile LONG worker_need_full;
 } vgpu_fb;
 
+/* audit U-4/L-3: pCtx1 is shared between the present thread (Copy/Signal/
+ * Flush in vgpu_fb_async_present) and the worker (Map/Unmap around its
+ * readback); serialize those context calls. */
+static SRWLOCK vgpu_fb_ctx_lock = SRWLOCK_INIT;
+
 /* HKLM\SOFTWARE\vgpu  Scanout (REG_SZ): "blob" leaves scanout primaries to the KMD's blob
  * scanout (SET_SCANOUT_BLOB of the shared dma-buf, no CPU copy); anything else or missing uses
  * the 2D framebuffer copy below, which works on every host.  Read once per process. */
@@ -667,9 +832,14 @@ vgpu_blob_scanout(void)
    if (mode < 0) {
       char v[16] = "";
       DWORD n = sizeof(v);
-      mode = RegGetValueA(HKEY_LOCAL_MACHINE, "SOFTWARE\\vgpu", "Scanout", RRF_RT_REG_SZ | RRF_SUBKEY_WOW6464KEY, NULL, v, &n) ==
-                   ERROR_SUCCESS &&
-                !_stricmp(v, "blob");
+      LSTATUS st = RegGetValueA(HKEY_LOCAL_MACHINE, "SOFTWARE\\vgpu", "Scanout",
+                                RRF_RT_REG_SZ | RRF_SUBKEY_WOW6464KEY, NULL, v, &n);
+      if (st == ERROR_SUCCESS && v[0] != '\0')
+         mode = !_stricmp(v, "blob");
+      else
+         /* Remote sessions (RDP/IddCx) capture DWM primaries directly and never
+          * invoke VioGpuVidPN framebuffer present, so default to blob scanout. */
+         mode = GetSystemMetrics(SM_REMOTESESSION) != 0 ? 1 : 0;
       TR_LOG("vgpu: scanout mode %s", mode ? "blob (GPU)" : "framebuffer copy");
    }
    return mode;
@@ -895,37 +1065,68 @@ vgpu_fb_worker(void *arg)
       }
       LARGE_INTEGER ready, done;
       QueryPerformanceCounter(&ready);
+
+      /* audit U-4/L-3: map the ring texture only around its own readback
+       * instead of caching m.pData after Unmap (a D3D11 contract violation
+       * that only survived because DXVK's staging slice happens to be
+       * allocated once).  Map/Unmap use pCtx1, serialized with the present
+       * thread's Copy/Signal by vgpu_fb_ctx_lock. */
+      D3D11_MAPPED_SUBRESOURCE m;
+      memset(&m, 0, sizeof(m));
+      bool mapped = false;
       {
-         /* the first frames' centre pixel tells a black-screen report apart: app vs. copy path */
-         static LONG logged;
-         const LONG nf = InterlockedIncrement(&logged);
-         if (nf <= 4) {
-            const UINT32 *c = (const UINT32 *)(vgpu_fb.ptr[job.slot] + (SIZE_T)(vgpu_fb.height / 2) * vgpu_fb.pitch[job.slot] +
-                                               (SIZE_T)(vgpu_fb.width / 2) * 4);
-            TR_LOG("vgpu: fb async frame %ld fence %llu centre=0x%08x", nf, (unsigned long long)job.value, *c);
-         }
+         AcquireSRWLockExclusive(&vgpu_fb_ctx_lock);
+         if (vgpu_fb.dev && vgpu_fb.dev->pCtx1 &&
+             SUCCEEDED(ID3D11DeviceContext1_Map(vgpu_fb.dev->pCtx1,
+                                                (ID3D11Resource *)vgpu_fb.ring[job.slot],
+                                                0, D3D11_MAP_READ, 0, &m)))
+            mapped = true;
+         ReleaseSRWLockExclusive(&vgpu_fb_ctx_lock);
       }
-
-      if (vgpu_tearcheck_enabled())
-         vgpu_tearcheck(vgpu_fb.ptr[job.slot] + (SIZE_T)job.y0 * vgpu_fb.pitch[job.slot] + (SIZE_T)job.x0 * 4,
-                        vgpu_fb.pitch[job.slot], job.x1 - job.x0, job.y1 - job.y0, vgpu_fb.format);
-
-      VIOGPU_ESCAPE esc;
-      memset(&esc, 0, sizeof(esc));
-      esc.Type = VIOGPU_FB_PRESENT;
-      esc.DataLength = sizeof(esc.FbPresent);
-      esc.FbPresent.Pixels = VioGpuUmPtr(vgpu_fb.ptr[job.slot] + (SIZE_T)job.y0 * vgpu_fb.pitch[job.slot] +
-                                         (SIZE_T)job.x0 * 4);
-      esc.FbPresent.Width = (ULONG)(job.x1 - job.x0);
-      esc.FbPresent.Height = (ULONG)(job.y1 - job.y0);
-      esc.FbPresent.Pitch = vgpu_fb.pitch[job.slot];
-      esc.FbPresent.Format = vgpu_fb.format;
-      esc.FbPresent.DstX = (ULONG)job.x0;
-      esc.FbPresent.DstY = (ULONG)job.y0;
-      esc.FbPresent.FrameId = (ULONG)job.value; /* frame END: its GPU work (and the readback) finished */
-      HRESULT hr = tritonKmEscape(&vgpu_fb.km, &esc);
-      if (FAILED(hr) || esc.FbPresent.NeedFull)
+      if (!mapped) {
+         static LONG mapfail;
+         if (InterlockedIncrement(&mapfail) <= 3)
+            TR_LOG("vgpu: fb async: map slot %u failed", job.slot);
          InterlockedExchange(&vgpu_fb.worker_need_full, 1);
+      } else {
+         const uint8_t *px = (const uint8_t *)m.pData;
+         const UINT pitch = m.RowPitch;
+
+         {
+            /* the first frames' centre pixel tells a black-screen report apart: app vs. copy path */
+            static LONG logged;
+            const LONG nf = InterlockedIncrement(&logged);
+            if (nf <= 4) {
+               const UINT32 *c = (const UINT32 *)(px + (SIZE_T)(vgpu_fb.height / 2) * pitch +
+                                                  (SIZE_T)(vgpu_fb.width / 2) * 4);
+               TR_LOG("vgpu: fb async frame %ld fence %llu centre=0x%08x", nf, (unsigned long long)job.value, *c);
+            }
+         }
+
+         if (vgpu_tearcheck_enabled())
+            vgpu_tearcheck(px + (SIZE_T)job.y0 * pitch + (SIZE_T)job.x0 * 4,
+                           pitch, job.x1 - job.x0, job.y1 - job.y0, vgpu_fb.format);
+
+         VIOGPU_ESCAPE esc;
+         memset(&esc, 0, sizeof(esc));
+         esc.Type = VIOGPU_FB_PRESENT;
+         esc.DataLength = sizeof(esc.FbPresent);
+         esc.FbPresent.Pixels = VioGpuUmPtr(px + (SIZE_T)job.y0 * pitch + (SIZE_T)job.x0 * 4);
+         esc.FbPresent.Width = (ULONG)(job.x1 - job.x0);
+         esc.FbPresent.Height = (ULONG)(job.y1 - job.y0);
+         esc.FbPresent.Pitch = pitch;
+         esc.FbPresent.Format = vgpu_fb.format;
+         esc.FbPresent.DstX = (ULONG)job.x0;
+         esc.FbPresent.DstY = (ULONG)job.y0;
+         esc.FbPresent.FrameId = (ULONG)job.value; /* frame END: its GPU work (and the readback) finished */
+         HRESULT hr = tritonKmEscape(&vgpu_fb.km, &esc);
+         if (FAILED(hr) || esc.FbPresent.NeedFull)
+            InterlockedExchange(&vgpu_fb.worker_need_full, 1);
+
+         AcquireSRWLockExclusive(&vgpu_fb_ctx_lock);
+         ID3D11DeviceContext1_Unmap(vgpu_fb.dev->pCtx1, (ID3D11Resource *)vgpu_fb.ring[job.slot], 0);
+         ReleaseSRWLockExclusive(&vgpu_fb_ctx_lock);
+      }
       QueryPerformanceCounter(&done);
       vgpu_fb_async_stats((UINT64)(job.x1 - job.x0) * (UINT64)(job.y1 - job.y0),
                           (UINT64)vgpu_fb.width * vgpu_fb.height, &job.queued, &ready, &done);
@@ -970,16 +1171,31 @@ vgpu_fb_reset(void)
    vgpu_fb.async_failed = async_failed;
 }
 
+/* audit H-4: the KMD blt-present copy can still reference a coherent source
+ * allocation after the UMD has queued the present; pfnDeallocateCb may fail
+ * (allocation busy) or destroy an allocation a pending present packet still
+ * names.  Try the deallocate, and on failure keep the handle on a per-device
+ * retire list retried at the next present / release / device destroy. */
+static void vgpuBltRetirePending(void);
+
+/* audit M-3: vgpu_fb is one process-wide presenter; serialize every entry
+ * (present, frame begin, device destroy) on top of the per-device present
+ * lock so two devices/threads cannot race reset against each other. */
+static SRWLOCK vgpu_fb_glock = SRWLOCK_INIT;
+
 /* Called from DestroyDevice before the device's state is torn down. */
 void
 vgpuFbDeviceDestroy(PTRITON_DEVICE pD)
 {
+   AcquireSRWLockExclusive(&vgpu_fb_glock);
+   vgpuBltRetirePending();
    if (vgpu_fb.dev == pD)
       vgpu_fb_reset();
+   ReleaseSRWLockExclusive(&vgpu_fb_glock);
 }
 
-/* Ring textures (persistently mapped: the pointer of one blocking Map at
- * creation stays valid), private fence and worker thread. */
+/* Ring textures (mapped by the worker around each readback; audit U-4/L-3),
+ * private fence and worker thread. */
 static bool
 vgpu_fb_async_setup(PTRITON_DEVICE pD, const D3D11_TEXTURE2D_DESC *sd)
 {
@@ -995,16 +1211,10 @@ vgpu_fb_async_setup(PTRITON_DEVICE pD, const D3D11_TEXTURE2D_DESC *sd)
       goto fail;
    }
    for (UINT i = 0; i < VGPU_FB_RING; i++) {
-      D3D11_MAPPED_SUBRESOURCE m;
       if (FAILED(ID3D11Device1_CreateTexture2D(pD->pDev1, sd, NULL, &vgpu_fb.ring[i]))) {
          vgpu_fb.ring[i] = NULL;
          goto fail;
       }
-      if (FAILED(ID3D11DeviceContext1_Map(pD->pCtx1, (ID3D11Resource *)vgpu_fb.ring[i], 0, D3D11_MAP_READ, 0, &m)))
-         goto fail;
-      vgpu_fb.ptr[i] = m.pData;
-      vgpu_fb.pitch[i] = m.RowPitch;
-      ID3D11DeviceContext1_Unmap(pD->pCtx1, (ID3D11Resource *)vgpu_fb.ring[i], 0);
    }
    if (!vgpu_fb.lock_init) {
       InitializeCriticalSection(&vgpu_fb.lock);
@@ -1071,11 +1281,14 @@ vgpu_fb_async_present(PTRITON_DEVICE pD, PTRITON_RESOURCE src, LONG x0, LONG y0,
    struct vgpu_fb_job job = { .x0 = x0, .y0 = y0, .x1 = x1, .y1 = y1, .slot = slot };
    QueryPerformanceCounter(&job.queued);
    D3D11_BOX box = { (UINT)x0, (UINT)y0, 0, (UINT)x1, (UINT)y1, 1 };
+   /* audit U-4/L-3: serialize pCtx1 use with the worker's Map/Unmap. */
+   AcquireSRWLockExclusive(&vgpu_fb_ctx_lock);
    ID3D11DeviceContext1_CopySubresourceRegion(pD->pCtx1, (ID3D11Resource *)vgpu_fb.ring[slot], 0, (UINT)x0,
                                               (UINT)y0, 0, src->pResource, 0, &box);
    job.value = ++vgpu_fb.fence_value;
    ID3D11DeviceContext4_Signal(pD->pCtx4, vgpu_fb.fence, job.value);
    ID3D11DeviceContext1_Flush(pD->pCtx1);
+   ReleaseSRWLockExclusive(&vgpu_fb_ctx_lock);
 
    EnterCriticalSection(&vgpu_fb.lock);
    vgpu_fb.jobs[(vgpu_fb.head + vgpu_fb.count) % VGPU_FB_RING] = job;
@@ -1093,20 +1306,24 @@ vgpu_fb_async_present(PTRITON_DEVICE pD, PTRITON_RESOURCE src, LONG x0, LONG y0,
 void
 vgpuFbFrameBegin(PTRITON_DEVICE pD)
 {
-   if (!vgpu_fb.async || vgpu_fb.dev != pD || vgpu_blob_scanout())
+   AcquireSRWLockExclusive(&vgpu_fb_glock);
+   if (!vgpu_fb.async || vgpu_fb.dev != pD || vgpu_blob_scanout()) {
+      ReleaseSRWLockExclusive(&vgpu_fb_glock);
       return;
+   }
    VIOGPU_ESCAPE esc;
    memset(&esc, 0, sizeof(esc));
    esc.Type = VIOGPU_FB_PRESENT;
    esc.DataLength = sizeof(esc.FbPresent);
    esc.FbPresent.FrameId = (ULONG)(vgpu_fb.fence_value + 1); /* the id vgpu_fb_async_present will use */
    tritonKmEscape(&pD->Km, &esc);
+   ReleaseSRWLockExclusive(&vgpu_fb_glock);
 }
 
 /* Copies the changed part of the frame (the bounding box of the DXGI dirty rects, or the whole
  * frame) into the KMD framebuffer: only that box is read back, copied and uploaded to the host. */
-void
-vgpuFbPresent(PTRITON_DEVICE pD, PTRITON_RESOURCE src, const RECT *rects, UINT nrects)
+static void
+vgpuFbPresentLocked(PTRITON_DEVICE pD, PTRITON_RESOURCE src, const RECT *rects, UINT nrects)
 {
    if (!src->pResource || !pD->pDev1 || !pD->pCtx1 || vgpu_blob_scanout())
       return;
@@ -1201,6 +1418,14 @@ vgpuFbPresent(PTRITON_DEVICE pD, PTRITON_RESOURCE src, const RECT *rects, UINT n
       TR_LOG("vgpu: fb present escape failed 0x%08lx (%ux%u)", hr, d.Width, d.Height);
 }
 
+void
+vgpuFbPresent(PTRITON_DEVICE pD, PTRITON_RESOURCE src, const RECT *rects, UINT nrects)
+{
+   AcquireSRWLockExclusive(&vgpu_fb_glock);
+   vgpuFbPresentLocked(pD, src, rects, nrects);
+   ReleaseSRWLockExclusive(&vgpu_fb_glock);
+}
+
 /* ---- blt-model windowed presents ---------------------------------------- */
 
 /* A blt-model present reaches DWM through the KMD: GenerateBltPresent copies
@@ -1210,6 +1435,77 @@ vgpuFbPresent(PTRITON_DEVICE pD, PTRITON_RESOURCE src, const RECT *rects, UINT n
  * instead, filled on the CPU from the finished frame: the KMD then emits
  * TRANSFER_TO_HOST + copy, the path ordinary windows already use.
  * Called under tritonPresentLock. */
+
+/* audit H-4: the KMD blt-present copy can still reference a coherent source
+ * allocation after the UMD has queued the present; pfnDeallocateCb may fail
+ * (allocation busy) or destroy an allocation a pending present packet still
+ * names.  Try the deallocate, and on failure keep the handle on a per-device
+ * retire list retried at the next present / release / device destroy. */
+typedef struct vgpu_blt_retire {
+   PTRITON_DEVICE pD;
+   D3DKMT_HANDLE h;
+} vgpu_blt_retire;
+static SRWLOCK vgpu_blt_retire_lock = SRWLOCK_INIT;
+static vgpu_blt_retire vgpu_blt_retire_list[512];
+static UINT vgpu_blt_retire_count;
+
+static bool
+vgpuBltDeallocOnce(PTRITON_DEVICE pD, D3DKMT_HANDLE h)
+{
+   if (!pD || !h || !pD->KTCallbacks.pfnDeallocateCb)
+      return false;
+   D3DDDICB_DEALLOCATE da;
+   memset(&da, 0, sizeof(da));
+   da.NumAllocations = 1;
+   da.HandleList = &h;
+   HRESULT hr = pD->KTCallbacks.pfnDeallocateCb(pD->hRTDevice.handle, &da);
+   if (FAILED(hr)) {
+      static LONG logged;
+      if (InterlockedIncrement(&logged) <= 6)
+         TR_LOG("vgpu: blt source: dealloc 0x%x failed 0x%08lx (present pending?), deferring", h, (unsigned long)hr);
+      return false;
+   }
+   return true;
+}
+
+static void
+vgpuBltRetirePending(void)
+{
+   AcquireSRWLockExclusive(&vgpu_blt_retire_lock);
+   UINT j = 0;
+   for (UINT i = 0; i < vgpu_blt_retire_count; i++) {
+      vgpu_blt_retire e = vgpu_blt_retire_list[i];
+      if (!vgpuBltDeallocOnce(e.pD, e.h))
+         vgpu_blt_retire_list[j++] = e;
+   }
+   vgpu_blt_retire_count = j;
+   ReleaseSRWLockExclusive(&vgpu_blt_retire_lock);
+}
+
+static void
+vgpuBltDeallocDeferred(PTRITON_DEVICE pD, D3DKMT_HANDLE h)
+{
+   if (!h)
+      return;
+   if (vgpuBltDeallocOnce(pD, h))
+      return;
+   /* a queued blt present retires at DWM's next frame boundary; give it a
+    * few milliseconds before parking the handle */
+   for (int i = 0; i < 8; i++) {
+      Sleep(2);
+      if (vgpuBltDeallocOnce(pD, h))
+         return;
+   }
+   AcquireSRWLockExclusive(&vgpu_blt_retire_lock);
+   if (vgpu_blt_retire_count < ARRAY_SIZE(vgpu_blt_retire_list))
+      vgpu_blt_retire_list[vgpu_blt_retire_count++] = (vgpu_blt_retire){ pD, h };
+   else {
+      static LONG full;
+      if (InterlockedIncrement(&full) <= 3)
+         TR_LOG("vgpu: blt retire list full; handle 0x%x leaked", h);
+   }
+   ReleaseSRWLockExclusive(&vgpu_blt_retire_lock);
+}
 
 void
 vgpuBltSourceRelease(PTRITON_DEVICE pD, PTRITON_RESOURCE r)
@@ -1225,14 +1521,9 @@ vgpuBltSourceRelease(PTRITON_DEVICE pD, PTRITON_RESOURCE r)
    r->vgpuPrevValid = FALSE;
    r->vgpuFastRun = 0;
    r->vgpuLastBltQpc = 0;
+   vgpuBltRetirePending();
    for (UINT i = 0; i < VGPU_BLT_SOURCE_RING; i++) {
-      if (r->hVgpuCoherent[i] && pD && pD->KTCallbacks.pfnDeallocateCb) {
-         D3DDDICB_DEALLOCATE da;
-         memset(&da, 0, sizeof(da));
-         da.NumAllocations = 1;
-         da.HandleList = &r->hVgpuCoherent[i];
-         pD->KTCallbacks.pfnDeallocateCb(pD->hRTDevice.handle, &da);
-      }
+      vgpuBltDeallocDeferred(pD, r->hVgpuCoherent[i]);
       r->hVgpuCoherent[i] = 0;
    }
    r->vgpuCoherentNext = 0;
@@ -1451,6 +1742,7 @@ D3DKMT_HANDLE
 vgpuBltSource(PTRITON_DEVICE pD, PTRITON_RESOURCE src, BOOL *pAsync)
 {
    *pAsync = FALSE;
+   vgpuBltRetirePending();
    /* the companion holds the resolved / single-subresource copy of the frame */
    ID3D11Resource *copy_src = src->pPresentCompanion ? src->pPresentCompanion : src->pResource;
    if (!copy_src || !pD->pDev1 || !pD->pCtx1 || !pD->KTCallbacks.pfnAllocateCb ||
@@ -1610,6 +1902,9 @@ npt_shared_texture_virgl_format(uint32_t dxgi_format)
    case DXGI_FORMAT_B8G8R8A8_UNORM: return VIRGL_FORMAT_B8G8R8A8_UNORM;
    case DXGI_FORMAT_B8G8R8X8_UNORM: return VIRGL_FORMAT_B8G8R8X8_UNORM;
    case DXGI_FORMAT_R8G8B8A8_UNORM: return VIRGL_FORMAT_R8G8B8A8_UNORM;
+   case DXGI_FORMAT_A8_UNORM:       return VIRGL_FORMAT_A8_UNORM;
+   case DXGI_FORMAT_R8_UNORM:       return VIRGL_FORMAT_R8_UNORM;
+   case DXGI_FORMAT_R16G16B16A16_FLOAT: return VIRGL_FORMAT_R16G16B16A16_FLOAT;
    default:
       TR_LOG("vgpu: shared texture: unmapped DXGI format %u, assuming BGRA8", dxgi_format);
       return VIRGL_FORMAT_B8G8R8A8_UNORM;

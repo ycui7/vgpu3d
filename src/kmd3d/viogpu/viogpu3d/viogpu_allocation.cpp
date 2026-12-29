@@ -45,8 +45,10 @@ void VioGpuAllocation::InitCommon(VioGpuAdapter *adapter)
     m_DxPhysicalAddress = 0;
 
     ExInitializeFastMutex(&m_Lock);
+    KeInitializeMutex(&m_EscapeLock, 0);
 
     m_refCount = 1;
+    m_OwnerAlloc = NULL;
     m_deferReleaseItem = IoAllocateWorkItem(m_adapter->GetPhysicalDevice());
     m_deferReleaseCount = 0;
     m_deferReleaseQueued = 0;
@@ -66,6 +68,10 @@ VioGpuAllocation::VioGpuAllocation(VioGpuAdapter *adapter, VIOGPU_RESOURCE_BLOB_
         !!(options->blob_flags & VIOGPU_BLOB_FLAG_RESIDENCY_ONLY);
     m_Id = residencyOnly ? 0 : m_adapter->resourceIdr.GetId();
     m_IsImport = FALSE;
+    if (m_Id != 0)
+    {
+        m_adapter->OwnerResInsert(m_Id, this);
+    }
     m_IsPrimary = FALSE;
     m_IsShared = FALSE;
     memcpy(&m_Blob.Options, options, sizeof(*options));
@@ -88,6 +94,10 @@ VioGpuAllocation::VioGpuAllocation(VioGpuAdapter *adapter, VIOGPU_RESOURCE_3D_OP
     InitCommon(adapter);
     m_Id = m_adapter->resourceIdr.GetId();
     m_IsImport = FALSE;
+    if (m_Id != 0)
+    {
+        m_adapter->OwnerResInsert(m_Id, this);
+    }
     m_IsPrimary = FALSE;
     m_IsShared = FALSE;
     memcpy(&m_3dOptions, options, sizeof(*options));
@@ -113,6 +123,13 @@ VioGpuAllocation::VioGpuAllocation(VioGpuAdapter *adapter, VIOGPU_RESOURCE_IMPOR
     // context and owns the id's lifetime.
     m_Id = options->res_id;
     m_IsImport = TRUE;
+    m_OwnerAlloc = m_adapter->OwnerAllocationByResIdRef(m_Id);
+    if (m_Id != 0 && m_OwnerAlloc == NULL)
+    {
+        DbgPrint(TRACE_LEVEL_ERROR,
+                 ("---> %s IMPORT res_id=%d owner already destroyed; refusing import\n", __FUNCTION__, m_Id));
+        m_Id = 0;
+    }
     m_IsPrimary = FALSE;
     m_IsShared = FALSE;
 
@@ -149,6 +166,20 @@ VioGpuAllocation::VioGpuAllocation(VioGpuAdapter *adapter, VIOGPU_RESOURCE_SHARE
     const BOOL adopt = options->create_ctx_id == VIOGPU_SHARED_IMPORT_CTX;
     m_Id = adopt ? (UINT)options->blob_id : m_adapter->resourceIdr.GetId();
     m_IsImport = adopt;
+    if (!adopt && m_Id != 0)
+    {
+        m_adapter->OwnerResInsert(m_Id, this);
+    }
+    else if (adopt && m_Id != 0)
+    {
+        m_OwnerAlloc = m_adapter->OwnerAllocationByResIdRef(m_Id);
+        if (m_OwnerAlloc == NULL)
+        {
+            DbgPrint(TRACE_LEVEL_ERROR,
+                     ("---> %s SHARED adopt res_id=%d owner already destroyed; refusing adopt\n", __FUNCTION__, m_Id));
+            m_Id = 0;
+        }
+    }
     m_IsPrimary = !!options->primary;
     m_IsShared = TRUE;
     m_SharedWidth = options->width;
@@ -327,7 +358,16 @@ void VioGpuAllocation::ReleaseDeferred()
     // and let it queue the work item.
     if (!m_deferReleaseItem)
     {
-        Release();
+        if (KeGetCurrentIrql() < DISPATCH_LEVEL)
+        {
+            Release();
+            return;
+        }
+        // audit M-5: OOM at construction left no work item.  Releasing from
+        // raised IRQL would run the PAGED destructor; leak the reference
+        // instead of bugchecking.
+        DbgPrint(TRACE_LEVEL_ERROR, ("%s alloc=%p no deferred work item at IRQL %d; leaking release\n",
+                                     __FUNCTION__, this, (int)KeGetCurrentIrql()));
         return;
     }
 
@@ -405,6 +445,7 @@ VioGpuAllocation::~VioGpuAllocation(void)
     m_adapter->PendingCreateRemove(this);
     m_adapter->KmtMapRemoveByAllocation(this);
     m_adapter->CookieMapRemoveByAllocation(this);
+    m_adapter->OwnerResRemoveByAllocation(this);
 
     // Tear down the KMD-owned shmem mappings (WDDM2).  A user VA must be
     // unmapped in the process it was mapped into before the BAR window is
@@ -412,16 +453,22 @@ VioGpuAllocation::~VioGpuAllocation(void)
     // mapping in that process.  A shared blob is legitimately RES_INFO'd
     // from several still-live processes (e.g. DWM), so this cannot assume
     // only the current process holds a mapping.
-    // An adapter stop (driver update, disable, TDR recovery) destroys every
-    // allocation from a System worker while the processes that map them keep
-    // running.  Their threads can still touch the views, so keep each range
-    // reserved (no access) after unmapping it: otherwise the next allocation
-    // in that process (its heap, the device it recreates) can land there and
-    // be silently corrupted by a stale write.  The Venus UMD catches the
-    // fault on the reservation, commits zeroed pages there and reports the
-    // device as lost.  Normal destroys run on the owning app's (or DWM's)
-    // threads and free the range as before.
-    const BOOLEAN teardown = IoThreadToProcess(PsGetCurrentThread()) == PsInitialSystemProcess;
+    // A mapping node still present here means the UMD never unmapped this
+    // view itself (a normal bo destroy retires its view through
+    // VIOGPU_RES_UNMAP_VIEW first), yet KMD is tearing the allocation down:
+    // an adapter stop from a System worker, a device-removal teardown, or a
+    // UMD-side device tear-down that skipped releasing some resource.  The
+    // process that owns the VA is still alive and its UMD may still hold a
+    // pointer into the view (a DXVK mappedPool chunk).  Do not hand the freed
+    // VA back to the OS allocator: another mapping (a file view, a heap
+    // allocation) can land there and the stale write then faults on a page
+    // the UMD cannot recognize.  Keep each range reserved (no access) after
+    // unmapping it; the Venus UMD's VA guard catches the fault on the
+    // reservation, commits zeroed pages there and reports the device as
+    // lost.  This must not depend on the destroying thread being a System
+    // worker: a device-removal destroy runs on the owning process's thread
+    // and previously freed the range, letting a read-only mapped file take
+    // it and turning DWM's D2D buffer memset into an unhandled write AV.
     for (KmdShmemMapping *m = m_KmdShmem.Maps; m != NULL;)
     {
         KmdShmemMapping *next = m->Next;
@@ -437,17 +484,14 @@ VioGpuAllocation::~VioGpuAllocation(void)
                     KeStackAttachProcess(m->Process, &apc);
                 }
                 MmUnmapLockedPages(m->UserVa, m->Mdl);
-                if (teardown)
+                PVOID base = m->UserVa;
+                SIZE_T size = MmGetMdlByteCount(m->Mdl);
+                NTSTATUS status = ZwAllocateVirtualMemory(ZwCurrentProcess(), &base, 0, &size, MEM_RESERVE,
+                                                          PAGE_NOACCESS);
+                if (!NT_SUCCESS(status))
                 {
-                    PVOID base = m->UserVa;
-                    SIZE_T size = MmGetMdlByteCount(m->Mdl);
-                    NTSTATUS status = ZwAllocateVirtualMemory(ZwCurrentProcess(), &base, 0, &size, MEM_RESERVE,
-                                                              PAGE_NOACCESS);
-                    if (!NT_SUCCESS(status))
-                    {
-                        DbgPrint(TRACE_LEVEL_WARNING,
-                                 ("%s res_id=%d could not reserve the dead view: 0x%x\n", __FUNCTION__, m_Id, status));
-                    }
+                    DbgPrint(TRACE_LEVEL_WARNING,
+                             ("%s res_id=%d could not reserve the dead view: 0x%x\n", __FUNCTION__, m_Id, status));
                 }
                 if (!own)
                 {
@@ -509,6 +553,11 @@ VioGpuAllocation::~VioGpuAllocation(void)
         // allocation's destructor performs the single destroy. m_DeviceAllocations
         // was already cleared above, detaching the id from this device's context.
         DbgPrint(TRACE_LEVEL_VERBOSE, ("<--> %s IMPORT res_id=%d: skip DestroyResource (not owner)\n", __FUNCTION__, m_Id));
+        if (m_OwnerAlloc != NULL)
+        {
+            m_OwnerAlloc->Release();
+            m_OwnerAlloc = NULL;
+        }
     }
     else if (m_Id == 0)
     {
@@ -960,11 +1009,21 @@ BOOLEAN VioGpuAllocation::MapBlob(UINT ctx_id, void (*complete_cb)(void *, void 
 
     if (!m_IsBlob) return FALSE;
 
-    // Already mapped: no host command issued, so complete_cb will not fire --
-    // report FALSE so the caller's pending count stays balanced.
-    auto lock_guard = LockGuard();
-    if (m_Blob.Mapped) return FALSE;
-    return MapBlobLocked(ctx_id, complete_cb, complete_ctx);
+    // audit M-4: serialize with the escape paths' blob window state (the
+    // queued map must not race the RES_INFO sync map or RELEASE_WINDOW).
+    KeWaitForSingleObject(&m_EscapeLock, Executive, KernelMode, FALSE, NULL);
+    BOOLEAN issued = FALSE;
+    {
+        auto lock_guard = LockGuard();
+        // Already mapped: no host command issued, so complete_cb will not
+        // fire -- report FALSE so the caller's pending count stays balanced.
+        if (!m_Blob.Mapped)
+        {
+            issued = MapBlobLocked(ctx_id, complete_cb, complete_ctx);
+        }
+    }
+    KeReleaseMutex(&m_EscapeLock, FALSE);
+    return issued;
 }
 
 BOOLEAN VioGpuAllocation::UnmapBlob(UINT ctx_id, void (*complete_cb)(void *, void *, void *), void *complete_ctx)
@@ -973,9 +1032,17 @@ BOOLEAN VioGpuAllocation::UnmapBlob(UINT ctx_id, void (*complete_cb)(void *, voi
 
     if (!m_IsBlob) return FALSE;
 
-    auto lock_guard = LockGuard();
-    if (!m_Blob.Mapped) return FALSE;
-    return UnmapBlobLocked(ctx_id, complete_cb, complete_ctx);
+    KeWaitForSingleObject(&m_EscapeLock, Executive, KernelMode, FALSE, NULL);
+    BOOLEAN issued = FALSE;
+    {
+        auto lock_guard = LockGuard();
+        if (m_Blob.Mapped)
+        {
+            issued = UnmapBlobLocked(ctx_id, complete_cb, complete_ctx);
+        }
+    }
+    KeReleaseMutex(&m_EscapeLock, FALSE);
+    return issued;
 }
 
 VioGpuAllocationLockGuard::VioGpuAllocationLockGuard(VioGpuAllocation *allocation) : m_Allocation(allocation)
@@ -1247,6 +1314,12 @@ NTSTATUS VioGpuAllocation::DxgkCreateAllocation(VioGpuAdapter *adapter, DXGKARG_
         return STATUS_NO_MEMORY;
     }
 
+    if (allocation->IsImport() && allocation->GetId() == 0)
+    {
+        allocation->Release();
+        return STATUS_INVALID_HANDLE;
+    }
+
     allocationInfo->hAllocation = allocation->ToHandle();
     // The lookup cookie rides after the exchange when the authoring side wrote
     // one; its presence is signalled by the private-data size.  Recording it
@@ -1274,7 +1347,18 @@ NTSTATUS VioGpuAllocation::DxgkCreateAllocation(VioGpuAdapter *adapter, DXGKARG_
         }
         if (cookie != 0)
         {
-            adapter->CookieMapInsert(cookie, allocation);
+            // audit H-1: a duplicate cookie made OpenAllocation resolve to the
+            // wrong allocation (first list match) and could privelege an
+            // open onto another process's blob.  Reject the create instead.
+            if (!adapter->CookieMapInsert(cookie, allocation))
+            {
+                DbgPrint(TRACE_LEVEL_ERROR,
+                         ("%s duplicate cookie=%llx alloc=%p; rejecting create\n", __FUNCTION__, cookie, allocation));
+                allocationInfo->hAllocation = NULL;
+                allocation->Release();
+                return STATUS_INVALID_PARAMETER;
+            }
+            allocation->SetCookie(cookie);
             DbgPrint(TRACE_LEVEL_VERBOSE,
                      ("%s cookie=%llx -> alloc=%p\n", __FUNCTION__, cookie, allocation));
         }
@@ -1609,9 +1693,21 @@ NTSTATUS VioGpuAllocation::EscapeResourceInfo(VIOGPU_RES_INFO_REQ *resInfo, VioG
     PAGED_CODE();
     DbgPrint(TRACE_LEVEL_VERBOSE, ("<---> %s res_id=%d isBlob=%d\n", __FUNCTION__, m_Id, m_IsBlob));
 
-    auto lock_guard = LockGuard();
+    // audit M-4: serialize the blob window/mapping state against the release
+    // window escape and the queued map/unmap paths with a dedicated mutex, and
+    // do NOT hold m_Lock across the synchronous host round-trip below: Close
+    // and DestroyAllocation must not block behind a stalled host.
+    KeWaitForSingleObject(&m_EscapeLock, Executive, KernelMode, FALSE, NULL);
 
-    // VidMm never commits our host-backed blobs into the shmem
+    NTSTATUS status = STATUS_SUCCESS;
+    BOOLEAN needMap = FALSE;
+    UINT mapCtxId = 0;
+    UINT resId = 0;
+    ULONGLONG mapOffset = 0;
+    {
+        auto lock_guard = LockGuard();
+
+        // VidMm never commits our host-backed blobs into the shmem
     // segment under GpuMmu (locks hand out system staging pages), so the
     // KMD owns placement: suballocate a shmem offset, map BAR+offset into
     // the calling process, and return the VA -- the UMD uses it instead
@@ -1645,6 +1741,11 @@ NTSTATUS VioGpuAllocation::EscapeResourceInfo(VIOGPU_RES_INFO_REQ *resInfo, VioG
                 if (m->Process == self)
                 {
                     userVa = m->UserVa;
+                    // vgpu: another bo in this process opens the same allocation
+                    // (audit H-5).  Count the extra reference so the first bo's
+                    // UNMAP_VIEW does not tear the mapping out from under the
+                    // other; the last release unmaps it.
+                    m->Refs++;
                     break;
                 }
             }
@@ -1711,6 +1812,7 @@ NTSTATUS VioGpuAllocation::EscapeResourceInfo(VIOGPU_RES_INFO_REQ *resInfo, VioG
                         node->Process = self;
                         node->Mdl = mdl;
                         node->UserVa = userVa;
+                        node->Refs = 1;
                         node->Next = m_KmdShmem.Maps;
                         m_KmdShmem.Maps = node;
                     }
@@ -1737,27 +1839,29 @@ NTSTATUS VioGpuAllocation::EscapeResourceInfo(VIOGPU_RES_INFO_REQ *resInfo, VioG
             DbgPrint(TRACE_LEVEL_ERROR,
                      ("%s res_id=%d no shmem mapping (placed=%d) -- failing RES_INFO\n",
                       __FUNCTION__, m_Id, m_KmdShmem.Placed));
-            return STATUS_INSUFFICIENT_RESOURCES;
+            status = STATUS_INSUFFICIENT_RESOURCES;
         }
-        resInfo->UserVa = (ULONGLONG)(ULONG_PTR)userVa;
-
-        // The window is placed and mapped into this process, but it is only
-        // backed once the host has mapped the blob's memory behind it.  Do
-        // that here, synchronously, so RES_INFO is a complete answer: the UMD
-        // gets a usable window with no MAP_BLOB packet and no scheduler drain
-        // to learn when the packet ran.  The control queue is FIFO, so the
-        // acknowledgement also proves this blob's CREATE_BLOB was processed --
-        // a ring command may name the res_id as soon as this returns.
-        //
-        // Only a created blob can be mapped; the UMD's RES_INFO retry loop
-        // spins here until the create it issued has been queued.
-        if (pMapDevice != NULL && m_Blob.Created && !m_Blob.Mapped &&
-            !MapBlobSyncLocked(pMapDevice))
+        if (status == STATUS_SUCCESS)
         {
-            // The UMD would otherwise write into an unbacked BAR window.
-            DbgPrint(TRACE_LEVEL_ERROR,
-                     ("%s res_id=%d host map failed -- failing RES_INFO\n", __FUNCTION__, m_Id));
-            return STATUS_DEVICE_NOT_READY;
+            resInfo->UserVa = (ULONGLONG)(ULONG_PTR)userVa;
+
+            // The window is placed and mapped into this process, but it is only
+            // backed once the host has mapped the blob's memory behind it.  Do
+            // that below, OUTSIDE m_Lock (audit M-4), so RES_INFO is a complete
+            // answer without blocking Close/DestroyAllocation on a stalled host.
+            // Only a created blob can be mapped; the UMD's RES_INFO retry loop
+            // spins until the create it issued has been queued.
+            if (pMapDevice != NULL && m_Blob.Created && !m_Blob.Mapped)
+            {
+                needMap = TRUE;
+                resId = m_Id;
+                mapOffset = m_Blob.MapOffset;
+                auto pEntry = Find(pMapDevice);
+                if (pEntry != nullptr)
+                {
+                    mapCtxId = pEntry->value.GetCtxId();
+                }
+            }
         }
     }
     else
@@ -1765,23 +1869,52 @@ NTSTATUS VioGpuAllocation::EscapeResourceInfo(VIOGPU_RES_INFO_REQ *resInfo, VioG
         resInfo->UserVa = 0;
     }
 
-    resInfo->Id = m_Id;
-    resInfo->Size = m_Size;
-    if (m_IsBlob)
+    if (status == STATUS_SUCCESS)
     {
-        resInfo->IsBlob = TRUE;
-        resInfo->IsCreated = m_Blob.Created;
-        resInfo->InfoValid = m_Blob.InfoValid;
-        resInfo->BlobMem = m_Blob.Options.blob_mem;
-        resInfo->BlobId = m_Blob.Options.blob_id;
-        resInfo->Info = m_Blob.Info;
+        resInfo->Id = m_Id;
+        resInfo->Size = m_Size;
+        if (m_IsBlob)
+        {
+            resInfo->IsBlob = TRUE;
+            resInfo->IsCreated = m_Blob.Created;
+            resInfo->InfoValid = m_Blob.InfoValid;
+            resInfo->BlobMem = m_Blob.Options.blob_mem;
+            resInfo->BlobId = m_Blob.Options.blob_id;
+            resInfo->Info = m_Blob.Info;
+        }
+        else
+        {
+            resInfo->IsBlob = FALSE;
+        }
     }
-    else
-    {
-        resInfo->IsBlob = FALSE;
     }
 
-    return STATUS_SUCCESS;
+    if (status == STATUS_SUCCESS && needMap)
+    {
+        // The control queue is FIFO, so the acknowledgement also proves this
+        // blob's CREATE_BLOB was processed -- a ring command may name the res_id
+        // as soon as this returns.
+        BOOLEAN mapped = FALSE;
+        if (resId != 0)
+        {
+            mapped = m_adapter->ctrlQueue.ResourceMapBlobSync(resId, mapCtxId, mapOffset);
+        }
+        if (!mapped)
+        {
+            // The UMD would otherwise write into an unbacked BAR window.
+            DbgPrint(TRACE_LEVEL_ERROR,
+                     ("%s res_id=%d host map failed -- failing RES_INFO\n", __FUNCTION__, m_Id));
+            status = STATUS_DEVICE_NOT_READY;
+        }
+        else
+        {
+            auto lock_guard = LockGuard();
+            m_Blob.Mapped = TRUE;
+        }
+    }
+
+    KeReleaseMutex(&m_EscapeLock, FALSE);
+    return status;
 }
 
 // Release the KMD-owned BAR window of a live mappable blob: the reverse of
@@ -1796,103 +1929,163 @@ NTSTATUS VioGpuAllocation::EscapeReleaseWindow(VioGpuDevice *pDevice, BOOLEAN vi
     PAGED_CODE();
     DbgPrint(TRACE_LEVEL_VERBOSE, ("<---> %s res_id=%d\n", __FUNCTION__, m_Id));
 
-    auto lock_guard = LockGuard();
+    // audit M-4: serialize against EscapeResourceInfo/MapBlob/UnmapBlob with
+    // m_EscapeLock, but release m_Lock before the synchronous host unmap wait
+    // below so Close/DestroyAllocation never block behind a stalled host.
+    KeWaitForSingleObject(&m_EscapeLock, Executive, KernelMode, FALSE, NULL);
 
-    if (!m_IsBlob || !IsMappable())
+    NTSTATUS status = STATUS_SUCCESS;
+    BOOLEAN handled = FALSE;
+    BOOLEAN needUnmap = FALSE;
+    UINT resId = 0;
+    UINT ctxId = 0;
     {
-        return STATUS_INVALID_PARAMETER;
-    }
-    if (!m_KmdShmem.Placed)
-    {
-        // Nothing to release; idempotent so the UMD's bookkeeping may
-        // trail a racing destroy.
-        return STATUS_SUCCESS;
-    }
+        auto lock_guard = LockGuard();
 
-    PEPROCESS self = PsGetCurrentProcess();
-    if (viewOnly)
-    {
-        // VIOGPU_RES_UNMAP_VIEW: drop the caller's mappings and nothing else.
-        for (KmdShmemMapping **pm = &m_KmdShmem.Maps; *pm != NULL;)
+        if (!m_IsBlob || !IsMappable())
         {
-            KmdShmemMapping *m = *pm;
-            if (m->Process != self)
+            status = STATUS_INVALID_PARAMETER;
+        }
+        else if (!m_KmdShmem.Placed)
+        {
+            // Nothing to release; idempotent so the UMD's bookkeeping may
+            // trail a racing destroy.
+            status = STATUS_SUCCESS;
+        }
+        else
+        {
+            PEPROCESS self = PsGetCurrentProcess();
+            if (viewOnly)
             {
-                pm = &m->Next;
-                continue;
+                // VIOGPU_RES_UNMAP_VIEW: drop one reference to the caller's mapping of
+                // this blob.  The mapping is per (allocation, process), so if another
+                // bo in the same process still holds it, keep the node and only
+                // decrement; the last release unmaps.  Nothing else is touched.
+                for (KmdShmemMapping **pm = &m_KmdShmem.Maps; *pm != NULL;)
+                {
+                    KmdShmemMapping *m = *pm;
+                    if (m->Process != self)
+                    {
+                        pm = &m->Next;
+                        continue;
+                    }
+                    if (m->Refs > 1)
+                    {
+                        m->Refs--;
+                        break;
+                    }
+                    if (m->UserVa != NULL)
+                    {
+                        MmUnmapLockedPages(m->UserVa, m->Mdl);
+                    }
+                    *pm = m->Next;
+                    IoFreeMdl(m->Mdl);
+                    ObDereferenceObject(m->Process);
+                    ExFreePoolWithTag(m, VIOGPUTAG);
+                }
+                status = STATUS_SUCCESS;
+                handled = TRUE;
             }
-            if (m->UserVa != NULL)
+            else
             {
-                MmUnmapLockedPages(m->UserVa, m->Mdl);
+                // The window backs every process's mapping of this blob, so it can only
+                // come down while the caller is the sole live mapper -- tearing it out
+                // from under another process would leave that process reading an
+                // unbacked BAR range.  Mappings of exited processes were already
+                // reclaimed by the OS and only their bookkeeping remains.
+                BOOLEAN busy = FALSE;
+                for (KmdShmemMapping *m = m_KmdShmem.Maps; m != NULL; m = m->Next)
+                {
+                    if (m->Process != self && PsGetProcessExitStatus(m->Process) == STATUS_PENDING)
+                    {
+                        DbgPrint(TRACE_LEVEL_WARNING,
+                                 ("%s res_id=%d window busy in another process\n", __FUNCTION__, m_Id));
+                        status = STATUS_DEVICE_BUSY;
+                        busy = TRUE;
+                        break;
+                    }
+                }
+                if (!busy)
+                {
+                    for (KmdShmemMapping *m = m_KmdShmem.Maps; m != NULL;)
+                    {
+                        KmdShmemMapping *next = m->Next;
+                        if (m->UserVa != NULL && m->Process == self)
+                        {
+                            MmUnmapLockedPages(m->UserVa, m->Mdl);
+                        }
+                        // Exited processes: the OS reclaimed their user VAs.  No
+                        // MmUnlockPages either way: the PFN array was hand-built over the
+                        // BAR range (see EscapeResourceInfo).
+                        IoFreeMdl(m->Mdl);
+                        ObDereferenceObject(m->Process);
+                        ExFreePoolWithTag(m, VIOGPUTAG);
+                        m = next;
+                    }
+                    m_KmdShmem.Maps = NULL;
+
+                    // The host must ACKNOWLEDGE the unmap before the window is recycled;
+                    // that wait runs outside m_Lock (below).
+                    if (m_Blob.Mapped)
+                    {
+                        if (m_Id != 0)
+                        {
+                            needUnmap = TRUE;
+                            resId = m_Id;
+                            auto pEntry = Find(pDevice);
+                            if (pEntry != nullptr)
+                            {
+                                ctxId = pEntry->value.GetCtxId();
+                            }
+                        }
+                        else
+                        {
+                            // Phantom allocation (res_id 0) never created a host blob;
+                            // clear local state and skip the wire op.
+                            m_Blob.Mapped = FALSE;
+                        }
+                    }
+                    if (!needUnmap)
+                    {
+                        m_adapter->ShmemFree(m_Blob.MapOffset, m_KmdShmem.MapSize);
+                        m_KmdShmem.Placed = FALSE;
+                        status = STATUS_SUCCESS;
+                        handled = TRUE;
+                    }
+                }
             }
-            *pm = m->Next;
-            IoFreeMdl(m->Mdl);
-            ObDereferenceObject(m->Process);
-            ExFreePoolWithTag(m, VIOGPUTAG);
-        }
-        return STATUS_SUCCESS;
-    }
-
-    // The window backs every process's mapping of this blob, so it can only
-    // come down while the caller is the sole live mapper -- tearing it out
-    // from under another process would leave that process reading an
-    // unbacked BAR range.  Mappings of exited processes were already
-    // reclaimed by the OS and only their bookkeeping remains.
-    for (KmdShmemMapping *m = m_KmdShmem.Maps; m != NULL; m = m->Next)
-    {
-        if (m->Process != self && PsGetProcessExitStatus(m->Process) == STATUS_PENDING)
-        {
-            DbgPrint(TRACE_LEVEL_WARNING,
-                     ("%s res_id=%d window busy in another process\n", __FUNCTION__, m_Id));
-            return STATUS_DEVICE_BUSY;
         }
     }
 
-    for (KmdShmemMapping *m = m_KmdShmem.Maps; m != NULL;)
+    if (needUnmap)
     {
-        KmdShmemMapping *next = m->Next;
-        if (m->UserVa != NULL && m->Process == self)
-        {
-            MmUnmapLockedPages(m->UserVa, m->Mdl);
-        }
-        // Exited processes: the OS reclaimed their user VAs.  No
-        // MmUnlockPages either way: the PFN array was hand-built over the
-        // BAR range (see EscapeResourceInfo).
-        IoFreeMdl(m->Mdl);
-        ObDereferenceObject(m->Process);
-        ExFreePoolWithTag(m, VIOGPUTAG);
-        m = next;
-    }
-    m_KmdShmem.Maps = NULL;
-
-    // The host must ACKNOWLEDGE the unmap before the window is recycled:
-    // once ShmemFree hands the offset out, the next blob is mapped there,
-    // and a still-live host mapping would alias it (the plain queued unmap
-    // can be dropped silently on a full virtqueue).  The ctx comes from
-    // the caller's device binding, as the by-id unmap packet path uses.
-    if (m_Blob.Mapped)
-    {
-        UINT ctxId = 0;
-        auto pEntry = Find(pDevice);
-        if (pEntry != nullptr)
-        {
-            ctxId = pEntry->value.GetCtxId();
-        }
-        if (m_Id != 0 && !m_adapter->ctrlQueue.ResourceUnmapBlobSync(m_Id, ctxId))
+        // The host must ACKNOWLEDGE the unmap before the window is recycled:
+        // once ShmemFree hands the offset out, the next blob is mapped there,
+        // and a still-live host mapping would alias it (the plain queued unmap
+        // can be dropped silently on a full virtqueue).  The ctx comes from
+        // the caller's device binding, as the by-id unmap packet path uses.
+        if (!m_adapter->ctrlQueue.ResourceUnmapBlobSync(resId, ctxId))
         {
             // Host mapping still live: keep the window.  The user
             // mappings are gone; the next RES_INFO rebuilds one over the
             // unchanged placement.
             DbgPrint(TRACE_LEVEL_ERROR,
                      ("%s res_id=%d host unmap failed; window kept\n", __FUNCTION__, m_Id));
-            return STATUS_UNSUCCESSFUL;
+            status = STATUS_UNSUCCESSFUL;
         }
-        m_Blob.Mapped = FALSE;
+        else
+        {
+            auto lock_guard = LockGuard();
+            m_Blob.Mapped = FALSE;
+            m_adapter->ShmemFree(m_Blob.MapOffset, m_KmdShmem.MapSize);
+            m_KmdShmem.Placed = FALSE;
+            status = STATUS_SUCCESS;
+        }
     }
+    UNREFERENCED_PARAMETER(handled);
 
-    m_adapter->ShmemFree(m_Blob.MapOffset, m_KmdShmem.MapSize);
-    m_KmdShmem.Placed = FALSE;
-    return STATUS_SUCCESS;
+    KeReleaseMutex(&m_EscapeLock, FALSE);
+    return status;
 }
 
 LinkedList<VioGpuDeviceAllocation>::Entry *VioGpuAllocation::Find(VioGpuDevice *pDevice)
@@ -1947,6 +2140,12 @@ VioGpuDeviceAllocation *VioGpuAllocation::Open(VioGpuDevice *pDevice)
         pEntry = m_DeviceAllocations.back();
         if (pEntry != nullptr)
         {
+            // audit M-7: register the entry in the device's back-list so a
+            // DestroyDevice that overtakes CloseAllocation can still detach it.
+            if (pDevice != NULL)
+            {
+                pDevice->LinkDeviceAllocation(&pEntry->value);
+            }
             AddRef(); // vgpu: released in Close when this entry goes (see Close)
         }
     }
@@ -2011,7 +2210,12 @@ BOOLEAN VioGpuAllocation::CloseEntry(VioGpuDeviceAllocation *pDeviceAllocation)
             m_adapter->KmtMapRemove(pEntry->value.m_hKmtAllocation, this);
             pEntry->value.m_hKmtAllocation = 0;
         }
-        UnmapBlobLocked(pEntry->value.GetCtxId(), NULL, NULL);
+        // audit C-1: do NOT unmap the host blob here.  m_Blob.Mapped and the
+        // host mapping are allocation-wide, not per device entry: a shared
+        // blob can have entries on several devices/processes, and unmapping
+        // on the first entry's close tears the host mapping out from under the
+        // surviving openers.  ~VioGpuAllocation unmaps once when the last
+        // reference is gone.
         m_DeviceAllocations.remove(pEntry);
         return TRUE;
     }
