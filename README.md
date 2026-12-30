@@ -16,7 +16,7 @@ No GPU passthrough, no second card, no vGPU licenses. The host keeps its desktop
 ![OpenGL](https://img.shields.io/badge/OpenGL-4.6-5586A4?logo=opengl&logoColor=white)
 ![OpenCL](https://img.shields.io/badge/OpenCL-3.0-ED1C24)
 ![32-bit too](https://img.shields.io/badge/apps-64%20%2B%2032--bit-informational)
-![Release](https://img.shields.io/badge/release-1.0.26360.2142-brightgreen)
+![Release](https://img.shields.io/badge/release-1.0.26361.9095-brightgreen)
 ![Status](https://img.shields.io/badge/status-working%20prototype-yellow)
 [![License: MITNC-1.1](https://img.shields.io/badge/License-MITNC--1.1-red.svg)](https://github.com/the-shop/mitnc/blob/v1.1/LICENSE)
 
@@ -32,10 +32,12 @@ No GPU passthrough, no second card, no vGPU licenses. The host keeps its desktop
 ## 🔀 Fork differences from upstream
 
 This fork is based on [fastchain/vgpu3d](https://github.com/fastchain/vgpu3d) and differs from the upstream
-README below in four areas:
+README below in these areas:
 
-- **Performance (round 1)** — up to 51× faster 3D present paths and 4× faster DWM composition versus the
-  upstream baseline (`9004`), with the frame-time bottlenecks removed.
+- **Performance (rounds 1 + 2)** — up to 51× faster 3D present paths and 4× faster DWM composition versus the
+  upstream baseline (`9004`), and a further +24 % on the D3D11 flip present in round 2 (≈1,116 → 1,384 FPS).
+- **Memory-safety / lifetime fixes** — stale mapped-view, handle and sync-object lifetime bugs across KMD, UMD
+  and Venus are fixed (the fault class behind intermittent `dwm.exe` / `explorer.exe` / `LogonUI.exe` crashes).
 - **Integrated-GPU focus** — the Windows VM runs on an **AMD iGPU**; the discrete GPU stays free for LLM inference.
 - **Crash fixes** — RDP reconnect no longer crashes `dwm.exe`, `LogonUI.exe` or `explorer.exe`.
 - **RDP frame integrity** — frame tearing over RDP is largely eliminated and windows no longer break up while being moved.
@@ -50,7 +52,7 @@ release build `1.0.26361.9079` against the upstream baseline `1.0.26361.9004`.
 
 - **Host OS:** Ubuntu Linux 26.04 (kernel 7.0.0-48) — QEMU/KVM
 - **Host CPU / GPU:** AMD Ryzen 7 9700X (8-core / 16-thread), integrated RDNA2 GPU (Mesa RADV, Venus), `/dev/dri/renderD128`
-- **Guest:** Windows 11 Enterprise LTSC (x64), 16 GiB RAM, `hostmem=4G`, interactive RDP session at 1920×1080, `Scanout = blob`
+- **Guest:** Windows 11 Enterprise LTSC (x64), 24 GiB RAM, `hostmem=4G`, interactive RDP session at 1920×1080, `Scanout = blob`
 - **Benchmark binary:** `src/umd/vgpu_bench/vgpu_bench.exe` (`-O2`, release build)
 
 | Benchmark | API | upstream `9004` | `9079` | Gain |
@@ -84,6 +86,38 @@ DWM composition runs at 125 Hz (`DWMFRAMEINTERVAL=8`), and the 1.5 ms present-fe
 event-wait sleep. On an AMD Ryzen 7 9700X iGPU this turns a 32 FPS desktop and 30 FPS D3D11 present
 into 125 FPS DWM and 1,000+ FPS D3D11 present, leaving the discrete GPU untouched for LLM workloads.
 
+#### Round 2 — present-path optimisation (`1.0.26361.9095`)
+
+Round 2 attacks the remaining per-frame overhead in the readback/blt present path used under RDP
+(`vgpuBltSource` → coherent staging → KMD `CpuBltTo`). Measured with the same `vgpu_bench` harness
+(2 trials, `9095` vs `9090`):
+
+| Benchmark | `9090` | `9095` | Gain |
+|---|---:|---:|---:|
+| `d3d11_3d_flip_720p` (Flip present) | 1,131.4 / 1,100.9 FPS (mean 1,116.2) | **1,405.95 / 1,362.16 FPS** (mean 1,384.1) | **+24.0 %** |
+| `d3d11_3d_flip_3buf_720p` | 1,054.4 FPS | **1,295.1 FPS** | **+22.8 %** |
+| `win32_dwm_flush` | 126 FPS | 126 FPS | — |
+| `vk_submit_fence_lat` | 23.8–24.5 µs | 22.8–23.2 µs | — |
+
+| Change | Component | Result |
+|---|---|---|
+| Early `Flush` right after `CopySubresourceRegion` (before `Map`) | UMD `vgpu_triton_backend.c` | GPU copy overlaps the CPU memcpy and KMD present |
+| Persistent blt-source staging map + 3-slot staging ring; depth-2 pipelining gated to `AllowFlexibleRefresh` flip-model swapchains (legacy blt stays at depth 1) | UMD `vgpu_triton_backend.c` | removes per-present Map/Unmap cost without tearing the legacy blt path |
+| SIMD / contiguous row copies in `CpuBltTo`, SIMD RGBA→BGRA swizzle | KMD `viogpu_allocation.cpp`, `vgpu_wc_copy.h` | cuts the CPU present copy cost |
+| Skip the present companion copy when the back buffer is host-linear (AMD RADV); gate off otherwise | Mesa WSI / triton | removes a 3.7 MB GPU copy per frame |
+
+`vkcube` mail-box present is 574 FPS (vs 554 on 9090, +3.6 %); removing its CPU WSI round-trip (shared
+D3D11-texture WSI) was probed but showed no gain on Venus, so it was not shipped.
+
+#### Host-native vs VM baseline
+
+Host-native (headless GNOME/Mutter 50.1 on the same Radeon iGPU via RADV): compositor frame-callback rate
+59.998 FPS @60 Hz / 119.946 FPS @120 Hz, `vkcube` Vulkan mailbox 4,389 FPS. The guest tracks its configured
+refresh exactly (125.0 FPS at `DWMFRAMEINTERVAL=8`), vsync-locks to 125 Hz, and pays ~73 % uncapped 3D
+overhead on the equivalent D3D11 flip comparison and ~86 % on the identical `vkcube` app. Small-model LLM
+degradation is minor: llama.cpp Qwen3.5-0.8B on Vulkan loses 4.4 % prefill (443.6 → 424.0 tok/s) and 0.75 %
+decode (37.2 → 36.9 tok/s); OpenCL compute loses ~5.4 % (550.7 → 520.8 GFLOPS).
+
 ---
 
 ### 🩹 Crash fixes
@@ -104,6 +138,41 @@ The RDP reconnect path used to crash the desktop compositor and XAML UI processe
 
 Verified: 36 consecutive RDP transitions (9 reconnect captures) and 8 alternating RDP/VNC logins
 with File Explorer open/close cycles — zero Application crash events, zero TDRs, stable dwm PID.
+
+---
+
+### 🧠 Memory-safety and lifetime fixes (`1.0.26361.9084`–`9090`)
+
+A code audit and crash-dump forensics found a set of stale-pointer / use-after-free / teardown-order bugs
+across KMD, UMD and Venus. They caused intermittent `dwm.exe` write access violations (e.g. a null-page
+write at `0x240599b0000` in a DXVK mapped buffer) during RDP transitions and partial/stale composited frames:
+
+- **VA-guard race** — two threads faulting on the same UNMAPPED page during an RDP transition: the Venus
+  `virtgpu_va_guard_handler` is now serialised on an SRW lock and treats already-repaired committed pages as
+  recoverable, so `dwm.exe` no longer dies with `0xc0000005`.
+- **Stale mapped-view VA** — `~VioGpuAllocation` now always reserves the dead view range (`MEM_RESERVE`,
+  `PAGE_NOACCESS`) for live processes, so a view's VA is never recycled while a process (DXVK/DWM) still holds
+  the mapped pointer. Shareable blobs also send `VIOGPU_RES_UNMAP_VIEW` on destroy.
+- **Handle / cookie aliasing** — duplicate cookies are rejected and `OpenAllocation` verifies cookie ownership;
+  the KMT map is keyed by (handle, process); `AllocationFromHandle`/`CookieMapLookup` return referenced
+  allocations; `CloseEntry` no longer unmaps the host blob that other opens still use.
+- **Venus device refresh** — an in-place `D3DKMT` device refresh now marks the renderer lost instead of
+  keeping stale `ctx.kmt`, drain-fence VA and bo handles.
+- **`sim_syncobj` UAF** — sync objects are refcounted / removed and destroy is locked.
+- **Leaks on error paths** — KMD allocations are destroyed when RES_INFO / sync / open fails after create.
+- **Import mapping** — imported mappable shared blobs use `RES_INFO.UserVa` (instead of `D3DKMTLock` staging
+  pages) or fail the map loudly.
+- **Teardown drains** — `VioGpuDevice` drains its allocation list; `VioGpuAdapter` drains the pending-create,
+  KMT-map, cookie and owner-resource lists; the allocation fast-mutex is no longer held across 10 s host waits.
+- **blt-source lifetime** — failed `pfnDeallocateCb` calls are parked and retried; the 3-slot blt ring is
+  released only when no present references it.
+- **DXVK KMT handle order** — `KmtDeviceHandle` is destroyed after the memory allocator frees its allocations.
+- **Boot guard** — no longer bricks the driver after an unclean reset (stale refusal markers are retried).
+- **Glyph corruption** — restored the conservative blt-source pipelining gate (`qpf/20` + `vgpuFastRun >= 8`),
+  fixing garbled taskbar/tray/flyout text during the first seconds of a fresh RDP session.
+
+Verified with the regression suite (`tests/`, R1–R5 + P1–P2): 24/24 alternating RDP/VNC logins, 0 Application
+1000/1001, 0 TDR, 0 `dwm` restarts, 0 new dumps; boot-guard reset-recovery and teardown tests pass.
 
 ---
 
