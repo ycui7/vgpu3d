@@ -354,6 +354,63 @@ vgpu_linear_layout(IUnknown *tex, uint64_t *pitch, uint64_t *offset)
    return ok;
 }
 
+/* Host-gated LINEAR present back buffers (P3): whether the host Vulkan
+ * driver can render into a pitch-linear (DRM_FORMAT_MOD_LINEAR) shared 2D
+ * colour image.  AMD RADV can; NVIDIA raises a graphics-class error (Xid 69)
+ * on linear colour render targets, so the gate stays off there and the
+ * private optimal back buffer + shared LINEAR companion path is kept.
+ * HKLM\SOFTWARE\vgpu LinearBackbuffer (REG_DWORD) overrides the auto probe:
+ * 0 = never, 1 = always, absent = probe the host Vulkan physical device
+ * through the in-process DXVK device's IDXGIVkInteropDevice1. */
+BOOL
+vgpuHostCanRenderLinear(PTRITON_DEVICE pD)
+{
+   static int can = -1;
+   if (can >= 0)
+      return can != 0;
+   DWORD v = 0, n = sizeof(v);
+   if (RegGetValueA(HKEY_LOCAL_MACHINE, "SOFTWARE\\vgpu", "LinearBackbuffer",
+                    RRF_RT_REG_DWORD | RRF_SUBKEY_WOW6464KEY, NULL, &v, &n) == ERROR_SUCCESS) {
+      can = v != 0;
+      TR_LOG("vgpu: linear backbuffer forced %s", can ? "on" : "off");
+      return can != 0;
+   }
+   can = 0;
+   if (pD && pD->pDev1) {
+      vgpu_interop *dev = NULL;
+      if (SUCCEEDED(((IUnknown *)pD->pDev1)->lpVtbl->QueryInterface((IUnknown *)pD->pDev1,
+                                                                    &vgpu_IID_IDXGIVkInteropDevice1,
+                                                                    (void **)&dev)) && dev) {
+         VkInstance inst = VK_NULL_HANDLE;
+         VkPhysicalDevice pd = VK_NULL_HANDLE;
+         VkDevice vkdev = VK_NULL_HANDLE;
+         ((void(STDMETHODCALLTYPE *)(vgpu_interop *, VkInstance *, VkPhysicalDevice *, VkDevice *))
+             dev->lpVtbl->GetVulkanHandles)(dev, &inst, &pd, &vkdev);
+         dev->lpVtbl->Release(dev);
+         HMODULE vk = GetModuleHandleA("vulkan-1.dll");
+         PFN_vkGetInstanceProcAddr gipa =
+            vk ? (PFN_vkGetInstanceProcAddr)(void *)GetProcAddress(vk, "vkGetInstanceProcAddr") : NULL;
+         PFN_vkGetPhysicalDeviceProperties gpd =
+            (gipa && inst && pd)
+               ? (PFN_vkGetPhysicalDeviceProperties)gipa(inst, "vkGetPhysicalDeviceProperties")
+               : NULL;
+         if (gpd) {
+            VkPhysicalDeviceProperties props;
+            gpd(pd, &props);
+            const char *name = props.deviceName;
+            if (props.vendorID == 0x1002 &&
+                (strstr(name, "AMD") || strstr(name, "RADV") || strstr(name, "Radeon")))
+               can = 1;
+            TR_LOG("vgpu: host vulkan vendor=0x%04x device=\"%s\" linear=%d",
+                   props.vendorID, name, can);
+         } else {
+            TR_LOG("vgpu: linear probe unavailable (vk=%p inst=%p pd=%p)", vk, inst, pd);
+         }
+      }
+   }
+   return can != 0;
+}
+
 /* A private D3DKMT device on our adapter, used to resolve a global share
  * handle to the KMD's res_id (RES_INFO). */
 static struct {
@@ -1177,6 +1234,7 @@ vgpu_fb_reset(void)
  * names.  Try the deallocate, and on failure keep the handle on a per-device
  * retire list retried at the next present / release / device destroy. */
 static void vgpuBltRetirePending(void);
+static void vgpu_blt_unlock_slot(PTRITON_DEVICE pD, D3DKMT_HANDLE h);
 
 /* audit M-3: vgpu_fb is one process-wide presenter; serialize every entry
  * (present, frame begin, device destroy) on top of the per-device present
@@ -1510,19 +1568,21 @@ vgpuBltDeallocDeferred(PTRITON_DEVICE pD, D3DKMT_HANDLE h)
 void
 vgpuBltSourceRelease(PTRITON_DEVICE pD, PTRITON_RESOURCE r)
 {
-   if (r->pVgpuStaging) {
-      ID3D11Texture2D_Release(r->pVgpuStaging);
-      r->pVgpuStaging = NULL;
+   for (UINT i = 0; i < VGPU_BLT_STAGING_RING; i++) {
+      if (r->pVgpuStagingRing[i]) {
+         ID3D11Texture2D_Release(r->pVgpuStagingRing[i]);
+         r->pVgpuStagingRing[i] = NULL;
+      }
    }
-   if (r->pVgpuStagingPrev) {
-      ID3D11Texture2D_Release(r->pVgpuStagingPrev);
-      r->pVgpuStagingPrev = NULL;
-   }
-   r->vgpuPrevValid = FALSE;
+   r->vgpuStagingNext = 0;
+   r->vgpuBltFrames = 0;
    r->vgpuFastRun = 0;
    r->vgpuLastBltQpc = 0;
    vgpuBltRetirePending();
    for (UINT i = 0; i < VGPU_BLT_SOURCE_RING; i++) {
+      if (r->pVgpuCoherentVa[i] && r->hVgpuCoherent[i])
+         vgpu_blt_unlock_slot(pD, r->hVgpuCoherent[i]);
+      r->pVgpuCoherentVa[i] = NULL;
       vgpuBltDeallocDeferred(pD, r->hVgpuCoherent[i]);
       r->hVgpuCoherent[i] = 0;
    }
@@ -1661,20 +1721,94 @@ vgpu_blt_stats(UINT w, UINT h, const LARGE_INTEGER bt[5])
 }
 
 /* Pipelined synchronous blt presents (see vgpuBltSource); on unless
- * HKLM\SOFTWARE\vgpu BltPipeline (REG_DWORD) = 0. */
-static bool
+ * HKLM\SOFTWARE\vgpu BltPipeline (REG_DWORD) = 0.  Value 1 ships the frame
+ * written one present ago, 2 (default) ships the frame written two presents
+ * ago (the 3-slot staging ring), hiding the GPU backlog behind two frames of
+ * CPU readback/present work; 0 disables pipelining. */
+static UINT
 vgpu_blt_pipeline(void)
+{
+   static int depth = -1;
+   if (depth < 0) {
+      DWORD v = 2, n = sizeof(v);
+      if (RegGetValueA(HKEY_LOCAL_MACHINE, "SOFTWARE\\vgpu", "BltPipeline", RRF_RT_REG_DWORD | RRF_SUBKEY_WOW6464KEY,
+                       NULL, &v, &n) != ERROR_SUCCESS)
+         v = 2;
+      depth = (int)v;
+      if (depth < 0)
+         depth = 0;
+      if (depth > (int)(VGPU_BLT_STAGING_RING - 1))
+         depth = (int)(VGPU_BLT_STAGING_RING - 1);
+      TR_LOG("vgpu: blt presents pipelined depth %d", depth);
+   }
+   return (UINT)depth;
+}
+
+/* P1: submit the frame's D3D11 batch (render + companion + staging copy)
+ * before the blocking Map in vgpuBltSource, so the GPU copy runs during the
+ * previous frame's CPU memcpy/KMD present window.  On unless
+ * HKLM\SOFTWARE\vgpu BltEarlyFlush (REG_DWORD) = 0. */
+static bool
+vgpu_blt_early_flush(void)
 {
    static int enabled = -1;
    if (enabled < 0) {
       DWORD v = 1, n = sizeof(v);
-      if (RegGetValueA(HKEY_LOCAL_MACHINE, "SOFTWARE\\vgpu", "BltPipeline", RRF_RT_REG_DWORD | RRF_SUBKEY_WOW6464KEY,
+      if (RegGetValueA(HKEY_LOCAL_MACHINE, "SOFTWARE\\vgpu", "BltEarlyFlush", RRF_RT_REG_DWORD | RRF_SUBKEY_WOW6464KEY,
                        NULL, &v, &n) != ERROR_SUCCESS)
          v = 1;
       enabled = v != 0;
-      TR_LOG("vgpu: blt presents %s", enabled ? "pipelined" : "not pipelined");
+      TR_LOG("vgpu: blt early flush %s", enabled ? "on" : "off");
    }
    return enabled;
+}
+
+/* P2: keep the blt-source ring slots mapped for the resource lifetime
+ * instead of pfnLockCb/pfnUnlockCb every present.  On unless
+ * HKLM\SOFTWARE\vgpu BltPersistentMap (REG_DWORD) = 0; a slot whose lock
+ * failed falls back to the per-present path. */
+static bool
+vgpu_blt_persistent_map(void)
+{
+   static int enabled = -1;
+   if (enabled < 0) {
+      DWORD v = 1, n = sizeof(v);
+      if (RegGetValueA(HKEY_LOCAL_MACHINE, "SOFTWARE\\vgpu", "BltPersistentMap", RRF_RT_REG_DWORD | RRF_SUBKEY_WOW6464KEY,
+                       NULL, &v, &n) != ERROR_SUCCESS)
+         v = 1;
+      enabled = v != 0;
+      TR_LOG("vgpu: blt persistent map %s", enabled ? "on" : "off");
+   }
+   return enabled;
+}
+
+static void *
+vgpu_blt_lock_slot(PTRITON_DEVICE pD, D3DKMT_HANDLE h)
+{
+   D3DDDICB_LOCK lock;
+   memset(&lock, 0, sizeof(lock));
+   lock.hAllocation = h;
+   lock.Flags.WriteOnly = 1;
+   HRESULT hr = pD->KTCallbacks.pfnLockCb(pD->hRTDevice.handle, &lock);
+   if (FAILED(hr) || !lock.pData) {
+      static LONG n;
+      if (InterlockedIncrement(&n) <= 5)
+         TR_LOG("vgpu: blt source: persistent Lock(0x%x) failed 0x%08lx", h, (unsigned long)hr);
+      return NULL;
+   }
+   return lock.pData;
+}
+
+static void
+vgpu_blt_unlock_slot(PTRITON_DEVICE pD, D3DKMT_HANDLE h)
+{
+   if (!pD || !h || !pD->KTCallbacks.pfnUnlockCb)
+      return;
+   D3DDDICB_UNLOCK unlock;
+   memset(&unlock, 0, sizeof(unlock));
+   unlock.NumAllocations = 1;
+   unlock.phAllocations = &h;
+   pD->KTCallbacks.pfnUnlockCb(pD->hRTDevice.handle, &unlock);
 }
 
 ULONGLONG
@@ -1739,7 +1873,7 @@ vgpu_blt_coherent_alloc(PTRITON_DEVICE pD, UINT width, UINT height)
 }
 
 D3DKMT_HANDLE
-vgpuBltSource(PTRITON_DEVICE pD, PTRITON_RESOURCE src, BOOL *pAsync)
+vgpuBltSource(PTRITON_DEVICE pD, PTRITON_RESOURCE src, BOOL *pAsync, BOOL allowPipeline)
 {
    *pAsync = FALSE;
    vgpuBltRetirePending();
@@ -1768,6 +1902,13 @@ vgpuBltSource(PTRITON_DEVICE pD, PTRITON_RESOURCE src, BOOL *pAsync)
             vgpuBltSourceRelease(pD, src);
             return 0;
          }
+         if (vgpu_blt_persistent_map()) {
+            src->pVgpuCoherentVa[k] = vgpu_blt_lock_slot(pD, src->hVgpuCoherent[k]);
+            if (!src->pVgpuCoherentVa[k]) {
+               vgpuBltSourceRelease(pD, src);
+               return 0;
+            }
+         }
       }
       D3D11_TEXTURE2D_DESC sd = d;
       sd.MipLevels = 1;
@@ -1776,10 +1917,11 @@ vgpuBltSource(PTRITON_DEVICE pD, PTRITON_RESOURCE src, BOOL *pAsync)
       sd.BindFlags = 0;
       sd.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
       sd.MiscFlags = 0;
-      if (FAILED(ID3D11Device1_CreateTexture2D(pD->pDev1, &sd, NULL, &src->pVgpuStaging)) ||
-          FAILED(ID3D11Device1_CreateTexture2D(pD->pDev1, &sd, NULL, &src->pVgpuStagingPrev))) {
-         vgpuBltSourceRelease(pD, src);
-         return 0;
+      for (UINT k = 0; k < VGPU_BLT_STAGING_RING; k++) {
+         if (FAILED(ID3D11Device1_CreateTexture2D(pD->pDev1, &sd, NULL, &src->pVgpuStagingRing[k]))) {
+            vgpuBltSourceRelease(pD, src);
+            return 0;
+         }
       }
       src->vgpuCoherentW = d.Width;
       src->vgpuCoherentH = d.Height;
@@ -1788,28 +1930,44 @@ vgpuBltSource(PTRITON_DEVICE pD, PTRITON_RESOURCE src, BOOL *pAsync)
    LARGE_INTEGER bt[5];
    QueryPerformanceCounter(&bt[0]);
    /* Pipelining: after a run of 8 consecutive presents less than 50 ms
-    * apart (sustained animation, not a startup/recovery burst), ship the
-    * previous frame, whose copy was flushed a present ago and has finished,
-    * instead of waiting for this one; the frame is shown one present late.
-    * Isolated presents (UI updates) keep waiting, so only the last frame of
-    * an animation can be one frame behind until the window presents again.
-    * Requiring a sustained run keeps short bursts (window/taskbar relayout,
-    * D2D glyph-atlas rebuild after a display-mode transition) from leaving
-    * their final frame one present behind. */
+    * apart (sustained animation, not a startup/recovery burst), ship a frame
+    * whose staging copy was queued (and flushed early, see P1 below) one or
+    * two presents ago and has finished, instead of waiting for this one; the
+    * frame is shown that many presents late.  Isolated presents (UI updates)
+    * keep waiting, so only the last frame of an animation can be behind until
+    * the window presents again.  Requiring a sustained run keeps short bursts
+    * (window/taskbar relayout, D2D glyph-atlas rebuild after a display-mode
+    * transition) from leaving their final frame behind. */
    static LARGE_INTEGER qpf;
    if (!qpf.QuadPart)
       QueryPerformanceFrequency(&qpf);
    const bool fast = src->vgpuLastBltQpc && bt[0].QuadPart - src->vgpuLastBltQpc < qpf.QuadPart / 20;
    src->vgpuFastRun = fast ? min(src->vgpuFastRun + 1, 1000u) : 0;
    src->vgpuLastBltQpc = bt[0].QuadPart;
-   const bool pipelined = vgpu_blt_pipeline() && src->vgpuPrevValid && src->vgpuFastRun >= 8;
-   ID3D11Texture2D *cur = src->pVgpuStaging, *prev = src->pVgpuStagingPrev;
+   const UINT depth = vgpu_blt_pipeline();
+   /* Flip-model windowed swapchains (AllowFlexibleRefresh: distinct rotating
+    * back buffers) can ship the frame written `depth` presents ago.  A
+    * blt-model swapchain has a single back buffer the app redraws as soon as
+    * Present returns, so only the one-present pipeline is used there (the
+    * existing baseline behaviour; deeper latency lets the app overwrite the
+    * back buffer while its readback copy is still queued and tears the frame). */
+   const UINT eff_depth = allowPipeline ? depth : (depth > 1 ? 1 : depth);
+   const bool pipelined = eff_depth >= 1 && src->vgpuBltFrames >= eff_depth && src->vgpuFastRun >= 8;
+   const UINT stg_slot = src->vgpuStagingNext;
+   ID3D11Texture2D *cur = src->pVgpuStagingRing[stg_slot];
+   ID3D11Texture2D *readback = pipelined
+       ? src->pVgpuStagingRing[(stg_slot + VGPU_BLT_STAGING_RING - eff_depth) % VGPU_BLT_STAGING_RING]
+       : cur;
    ID3D11DeviceContext1_CopySubresourceRegion(pD->pCtx1, (ID3D11Resource *)cur, 0, 0, 0, 0, copy_src, 0, NULL);
-   ID3D11Texture2D *readback = pipelined ? prev : cur;
-   /* this frame's texture becomes the next present's previous frame */
-   src->pVgpuStagingPrev = cur;
-   src->pVgpuStaging = prev;
-   src->vgpuPrevValid = TRUE;
+   /* P1: submit the batch now so the GPU executes the copy while this
+    * thread's previous frame memcpy / KMD blt present is still running,
+    * instead of stalling the Map below on a batch only flushed at present
+    * end.  Flush only submits; present ordering and pipelining unchanged. */
+   if (vgpu_blt_early_flush())
+      ID3D11DeviceContext1_Flush(pD->pCtx1);
+   /* this frame's texture becomes a future readback slot */
+   src->vgpuStagingNext = (stg_slot + 1) % VGPU_BLT_STAGING_RING;
+   src->vgpuBltFrames++;
    D3D11_MAPPED_SUBRESOURCE m;
    if (FAILED(ID3D11DeviceContext1_Map(pD->pCtx1, (ID3D11Resource *)readback, 0,
                                        D3D11_MAP_READ, 0, &m)))
@@ -1818,22 +1976,32 @@ vgpuBltSource(PTRITON_DEVICE pD, PTRITON_RESOURCE src, BOOL *pAsync)
 
    /* next ring slot: the previous presents' slots may still be waiting in the KMD for DWM's
     * next frame boundary */
-   const D3DKMT_HANDLE coherent = src->hVgpuCoherent[src->vgpuCoherentNext];
-   src->vgpuCoherentNext = (src->vgpuCoherentNext + 1) % VGPU_BLT_SOURCE_RING;
-   D3DDDICB_LOCK lock;
-   memset(&lock, 0, sizeof(lock));
-   lock.hAllocation = coherent;
-   lock.Flags.WriteOnly = 1;
-   HRESULT hr = pD->KTCallbacks.pfnLockCb(pD->hRTDevice.handle, &lock);
+   const UINT slot = src->vgpuCoherentNext;
+   const D3DKMT_HANDLE coherent = src->hVgpuCoherent[slot];
+   src->vgpuCoherentNext = (slot + 1) % VGPU_BLT_SOURCE_RING;
+   /* P2: slots mapped for the resource lifetime skip the per-present
+    * pfnLockCb/pfnUnlockCb; a slot whose persistent lock failed falls back
+    * to the per-present lock below */
+   void *const mapped = src->pVgpuCoherentVa[slot];
+   void *dst = mapped;
+   HRESULT hr = S_OK;
+   if (!mapped) {
+      D3DDDICB_LOCK lock;
+      memset(&lock, 0, sizeof(lock));
+      lock.hAllocation = coherent;
+      lock.Flags.WriteOnly = 1;
+      hr = pD->KTCallbacks.pfnLockCb(pD->hRTDevice.handle, &lock);
+      dst = lock.pData;
+   }
    QueryPerformanceCounter(&bt[2]);
    bt[3] = bt[2];
    D3DKMT_HANDLE ret = 0;
-   if (FAILED(hr) || !lock.pData) {
+   if (FAILED(hr) || !dst) {
       static LONG n;
       if (InterlockedIncrement(&n) <= 5)
-         TR_LOG("vgpu: blt source: Lock(0x%x) failed 0x%08lx", coherent, hr);
+         TR_LOG("vgpu: blt source: Lock(0x%x) failed 0x%08lx", coherent, (unsigned long)hr);
    }
-   if (SUCCEEDED(hr) && lock.pData) {
+   if (SUCCEEDED(hr) && dst) {
       if (vgpu_tearcheck_enabled())
          vgpu_tearcheck((const uint8_t *)m.pData, m.RowPitch, (LONG)d.Width, (LONG)d.Height, d.Format);
       const UINT row = d.Width * 4;
@@ -1846,30 +2014,21 @@ vgpuBltSource(PTRITON_DEVICE pD, PTRITON_RESOURCE src, BOOL *pAsync)
        * so copy (and swizzle) it in one pass instead of Height per-row copies. */
       if (m.RowPitch == row) {
          if (!swizzle || two_pass)
-            vgpu_copy_from_gpu(lock.pData, m.pData, total);
-         if (swizzle) {
-            const uint32_t *s32 = two_pass ? (const uint32_t *)lock.pData : (const uint32_t *)m.pData;
-            uint32_t *t32 = (uint32_t *)lock.pData;
-            const SIZE_T pixels = (SIZE_T)d.Width * d.Height;
-            for (SIZE_T i = 0; i < pixels; i++) {
-               const uint32_t p = s32[i]; /* RGBA in memory -> BGRA */
-               t32[i] = (p & 0xff00ff00u) | ((p & 0xffu) << 16) | ((p >> 16) & 0xffu);
-            }
-         }
+            vgpu_copy_from_gpu(dst, m.pData, total);
+         if (swizzle)
+            vgpu_swizzle_rgba_bgra((uint32_t *)dst,
+                                   two_pass ? (const uint32_t *)dst : (const uint32_t *)m.pData,
+                                   (SIZE_T)d.Width * d.Height);
       } else {
          for (UINT y = 0; y < d.Height; y++) {
             const uint8_t *s = (const uint8_t *)m.pData + (SIZE_T)y * m.RowPitch;
-            uint8_t *t = (uint8_t *)lock.pData + (SIZE_T)y * row;
+            uint8_t *t = (uint8_t *)dst + (SIZE_T)y * row;
             if (!swizzle || two_pass)
                vgpu_copy_from_gpu(t, s, row);
-            if (swizzle) {
-               const uint32_t *s32 = two_pass ? (const uint32_t *)t : (const uint32_t *)s;
-               uint32_t *t32 = (uint32_t *)t;
-               for (UINT x = 0; x < d.Width; x++) {
-                  const uint32_t p = s32[x]; /* RGBA in memory -> BGRA */
-                  t32[x] = (p & 0xff00ff00u) | ((p & 0xffu) << 16) | ((p >> 16) & 0xffu);
-               }
-            }
+            if (swizzle)
+               vgpu_swizzle_rgba_bgra((uint32_t *)t,
+                                      two_pass ? (const uint32_t *)t : (const uint32_t *)s,
+                                      (SIZE_T)d.Width);
          }
       }
       {
@@ -1883,16 +2042,18 @@ vgpuBltSource(PTRITON_DEVICE pD, PTRITON_RESOURCE src, BOOL *pAsync)
          }
       }
       QueryPerformanceCounter(&bt[3]);
-      D3DDDICB_UNLOCK unlock;
-      memset(&unlock, 0, sizeof(unlock));
-      unlock.NumAllocations = 1;
-      unlock.phAllocations = &coherent;
-      pD->KTCallbacks.pfnUnlockCb(pD->hRTDevice.handle, &unlock);
+      if (!mapped) {
+         D3DDDICB_UNLOCK unlock;
+         memset(&unlock, 0, sizeof(unlock));
+         unlock.NumAllocations = 1;
+         unlock.phAllocations = &coherent;
+         pD->KTCallbacks.pfnUnlockCb(pD->hRTDevice.handle, &unlock);
+      }
       ret = coherent;
    } else {
       static LONG n;
       if (InterlockedIncrement(&n) <= 3)
-         TR_LOG("vgpu: blt source: lock failed 0x%08lx", hr);
+         TR_LOG("vgpu: blt source: lock failed 0x%08lx", (unsigned long)hr);
    }
    ID3D11DeviceContext1_Unmap(pD->pCtx1, (ID3D11Resource *)readback, 0);
    QueryPerformanceCounter(&bt[4]);

@@ -1,5 +1,5 @@
 diff --git a/src/virtio/neptune/triton/triton.h b/src/virtio/neptune/triton/triton.h
-index 97e8402..3e6a536 100644
+index 97e8402..a997d05 100644
 --- a/src/virtio/neptune/triton/triton.h
 +++ b/src/virtio/neptune/triton/triton.h
 @@ -38,6 +38,7 @@
@@ -63,7 +63,7 @@ index 97e8402..3e6a536 100644
  
  /* Map the DDI's D3DWDDM2_0DDI_CONTEXTTYPE_FLAG bit flag to the sequential
   * D3D11_CONTEXT_TYPE enum (they diverge at COPY/VIDEO). Defined in
-@@ -342,6 +364,26 @@ typedef struct TRITON_RESOURCE {
+@@ -342,6 +364,32 @@ typedef struct TRITON_RESOURCE {
  
      /* Head of the intrusive list of live views wrapping this resource. */
      TRITON_VIEWLINK       *pViewList;
@@ -77,20 +77,26 @@ index 97e8402..3e6a536 100644
 +     * next frame boundary, so the next present writes the next slot (see vgpuBltSource) */
 +#define VGPU_BLT_SOURCE_RING 3
 +    D3DKMT_HANDLE          hVgpuCoherent[VGPU_BLT_SOURCE_RING];
++    /* Persistent CPU pointers for the ring slots (mapped once on first
++     * present, unlocked at release), NULL when a slot fell back to a
++     * per-present Lock/Unlock (see vgpuBltSource). */
++    void                  *pVgpuCoherentVa[VGPU_BLT_SOURCE_RING];
 +    UINT                   vgpuCoherentNext;
 +    UINT                   vgpuCoherentW, vgpuCoherentH;
-+    ID3D11Texture2D       *pVgpuStaging;
-+    /* pipelined synchronous blt presents: while the app presents continuously,
-+     * the frame shipped is the previous one, whose readback has finished */
-+    ID3D11Texture2D       *pVgpuStagingPrev;
-+    BOOL                   vgpuPrevValid;
++    /* pipelined synchronous blt presents: a ring of staging textures so the
++     * frame shipped can be 1 or 2 presents old (see vgpuBltSource) while the
++     * current frame's copy is still executing on the GPU */
++#define VGPU_BLT_STAGING_RING 3
++    ID3D11Texture2D       *pVgpuStagingRing[VGPU_BLT_STAGING_RING];
++    UINT                   vgpuStagingNext;  /* ring slot written by this present */
++    UINT                   vgpuBltFrames;    /* presents queued since ring setup */
 +    UINT                   vgpuFastRun;      /* consecutive presents < 50 ms apart */
 +    LONGLONG               vgpuLastBltQpc;
 +#endif
  } TRITON_RESOURCE, *PTRITON_RESOURCE;
  
  /* Views keep the host desc they were created with, so recreating them after
-@@ -494,6 +536,10 @@ void tritonUpdateTirPixelShader(PTRITON_DEVICE pD);
+@@ -494,6 +542,10 @@ void tritonUpdateTirPixelShader(PTRITON_DEVICE pD);
  /* Fill r's present companion, if any (tritonResource.c). */
  void tritonResourceSyncPresentCompanion(PTRITON_DEVICE pD, PTRITON_RESOURCE r);
  
@@ -358,17 +364,21 @@ index 537df8d..480106a 100644
          vd.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
          vd.Buffer.FirstElement = pArgs->Buffer.FirstElement;
 diff --git a/src/virtio/neptune/triton/tritonDxgi.c b/src/virtio/neptune/triton/tritonDxgi.c
-index 43541ff..dbb2d34 100644
+index 43541ff..10e169d 100644
 --- a/src/virtio/neptune/triton/tritonDxgi.c
 +++ b/src/virtio/neptune/triton/tritonDxgi.c
-@@ -22,6 +22,15 @@
+@@ -22,6 +22,19 @@
  
  #include "tritonBlitShaders.h"
  
 +#ifdef VGPU_DXVK_INPROC
 +void vgpuFbPresent(PTRITON_DEVICE pD, PTRITON_RESOURCE src, const RECT *rects, UINT nrects); /* vgpu_triton_backend.c */
 +void vgpuFbFrameBegin(PTRITON_DEVICE pD); /* vgpu_triton_backend.c */
-+D3DKMT_HANDLE vgpuBltSource(PTRITON_DEVICE pD, PTRITON_RESOURCE src, BOOL *pAsync);
++/* allowPipeline TRUE only for a flip-model windowed swapchain
++ * (Flags.AllowFlexibleRefresh): its distinct rotating back buffers allow the
++ * full two-present pipeline.  A blt-model swapchain has one back buffer the
++ * app redraws as soon as Present returns, so it is capped to one present. */
++D3DKMT_HANDLE vgpuBltSource(PTRITON_DEVICE pD, PTRITON_RESOURCE src, BOOL *pAsync, BOOL allowPipeline);
 +BOOL vgpuBlobScanout(void);
 +void vgpuPresentStats(UINT flags, BOOL windowed, const LARGE_INTEGER *t0, const LARGE_INTEGER *t1);
 +void vgpuPresentTailStats(BOOL windowed, const LARGE_INTEGER *t1, const LARGE_INTEGER *t2, const LARGE_INTEGER *t3);
@@ -377,7 +387,7 @@ index 43541ff..dbb2d34 100644
  /* Lazily create the GPU-done fence (rationale: the present-fence block in
   * triton.h).  Caller holds presentLock.  Returns TRUE if fencing is
   * available; FALSE => unfenced (bare-Flush) present. */
-@@ -65,6 +74,15 @@ tritonPresentEnsureFenceLocked(PTRITON_DEVICE pD)
+@@ -65,6 +78,15 @@ tritonPresentEnsureFenceLocked(PTRITON_DEVICE pD)
     return TRUE;
  }
  
@@ -393,7 +403,7 @@ index 43541ff..dbb2d34 100644
  /* Pop a reusable auto-reset event for one GPU-done wait (caller holds
   * presentLock).  Every concurrent waiter takes its own event, for the reason
   * given with the pool in triton.h.  The KMD signals it (via npt_event's
-@@ -213,7 +231,10 @@ triton_pt_account(double sig, double arm, double wait, BOOL already)
+@@ -213,7 +235,10 @@ triton_pt_account(double sig, double arm, double wait, BOOL already)
   *   pPrimaryDesc).  The consumer is dwm.exe sampling a shared texture from
   *   another process; the frame-ready signal is pfnPresentCb itself and no
   *   scanout-side gate can order that handoff, so the producer must not
@@ -405,7 +415,7 @@ index 43541ff..dbb2d34 100644
   *
   * arm=FALSE              presentation blts: the pixels travel in the DMA
   *   buffer's transfer commands, not in a fenced GPU render.
-@@ -413,6 +434,18 @@ tritonPresentFlushAndGate(PTRITON_DEVICE pD, BOOL arm, BOOL wait)
+@@ -413,6 +438,18 @@ tritonPresentFlushAndGate(PTRITON_DEVICE pD, BOOL arm, BOOL wait)
     /* Whether a SetEventOnCompletion registration is still outstanding on
      * hEvt.  Only a wait that actually consumed the signal clears it. */
     BOOL regOutstanding = TRUE;
@@ -424,7 +434,7 @@ index 43541ff..dbb2d34 100644
     while (ID3D11Fence_GetCompletedValue(pFence) < v) {
        const ULONGLONG now = GetTickCount64();
        if (now >= deadline) {
-@@ -589,6 +622,8 @@ tritonDxgiPresent(DXGI_DDI_ARG_PRESENT *pArgs)
+@@ -589,6 +626,8 @@ tritonDxgiPresent(DXGI_DDI_ARG_PRESENT *pArgs)
     PTRITON_RESOURCE dst = (PTRITON_RESOURCE)(uintptr_t)pArgs->hDstResource;
  
     if (!pD || !src) return E_INVALIDARG;
@@ -433,7 +443,7 @@ index 43541ff..dbb2d34 100644
     /* Pin the device for the whole present (see presentInFlight in triton.h). */
     InterlockedIncrement(&pD->presentInFlight);
     /* Windowed flip-model devices never created a primary, so the kernel
-@@ -616,12 +651,71 @@ tritonDxgiPresent(DXGI_DDI_ARG_PRESENT *pArgs)
+@@ -616,12 +655,71 @@ tritonDxgiPresent(DXGI_DDI_ARG_PRESENT *pArgs)
      * submits), composited surfaces block until the GPU finishes (DWM's
      * sampling cannot be ordered any other way).  See
      * tritonPresentFlushAndGate. */
@@ -462,7 +472,7 @@ index 43541ff..dbb2d34 100644
 +       * asynchronous: the KMD copies after the token retires (no wait here) */
 +      BOOL vgpuAsync = FALSE;
 +      tritonPresentLock(pD);
-+      vgpuSrc = vgpuBltSource(pD, src, &vgpuAsync);
++      vgpuSrc = vgpuBltSource(pD, src, &vgpuAsync, pArgs->Flags.AllowFlexibleRefresh != 0);
 +      tritonPresentUnlock(pD);
 +      vgpuBltDone = TRUE;
 +      tritonPresentFlushAndGate(pD, vgpuAsync /* arm */, FALSE /* wait */);
@@ -507,7 +517,7 @@ index 43541ff..dbb2d34 100644
  
     /* DXGIDDICB_PRESENT (MSDN):
      *   hSrcAllocation  the rendered back buffer to present (a flip-primary
-@@ -631,11 +725,24 @@ tritonDxgiPresent(DXGI_DDI_ARG_PRESENT *pArgs)
+@@ -631,11 +729,24 @@ tritonDxgiPresent(DXGI_DDI_ARG_PRESENT *pArgs)
      *   pDXGIContext    runtime cookie threaded through unchanged. */
     DXGIDDICB_PRESENT cb;
     memset(&cb, 0, sizeof(cb));
@@ -533,7 +543,7 @@ index 43541ff..dbb2d34 100644
     InterlockedDecrement(&pD->presentInFlight);
     return hr;
  }
-@@ -1317,6 +1424,8 @@ tritonDxgiPresent1(DXGI_DDI_ARG_PRESENT1 *pArgs)
+@@ -1317,6 +1428,8 @@ tritonDxgiPresent1(DXGI_DDI_ARG_PRESENT1 *pArgs)
        (PTRITON_RESOURCE)(uintptr_t)pArgs->phSurfacesToPresent[0].hSurface;
     PTRITON_RESOURCE dst = (PTRITON_RESOURCE)(uintptr_t)pArgs->hDstResource;
     if (!src) return E_INVALIDARG;
@@ -542,7 +552,7 @@ index 43541ff..dbb2d34 100644
     InterlockedIncrement(&pD->presentInFlight);   /* see tritonDxgiPresent */
     if (!pD->hKMContext)
        tritonPresentEnsureKernelContext(pD);
-@@ -1333,20 +1442,92 @@ tritonDxgiPresent1(DXGI_DDI_ARG_PRESENT1 *pArgs)
+@@ -1333,20 +1446,92 @@ tritonDxgiPresent1(DXGI_DDI_ARG_PRESENT1 *pArgs)
      * the shared dmabuf.  Arm always -- the KMD's flip gate is keyed on the
      * token the arm submits; wait only for composited (non-primary)
      * surfaces. */
@@ -571,7 +581,7 @@ index 43541ff..dbb2d34 100644
 +       * asynchronous: the KMD copies after the token retires (no wait here) */
 +      BOOL vgpuAsync = FALSE;
 +      tritonPresentLock(pD);
-+      vgpuSrc = vgpuBltSource(pD, src, &vgpuAsync);
++      vgpuSrc = vgpuBltSource(pD, src, &vgpuAsync, pArgs->Flags.AllowFlexibleRefresh != 0);
 +      tritonPresentUnlock(pD);
 +      vgpuBltDone = TRUE;
 +      tritonPresentFlushAndGate(pD, vgpuAsync /* arm */, FALSE /* wait */);
@@ -1465,39 +1475,41 @@ index c658197..6516fb5 100644
  
  static void APIENTRY
 diff --git a/src/virtio/neptune/triton/tritonResource.c b/src/virtio/neptune/triton/tritonResource.c
-index 4ee6e3b..0b07f8a 100644
+index 4ee6e3b..b8efcbe 100644
 --- a/src/virtio/neptune/triton/tritonResource.c
 +++ b/src/virtio/neptune/triton/tritonResource.c
-@@ -15,6 +15,11 @@
+@@ -15,6 +15,12 @@
  
  #include "virtio/virtio-gpu/wddm_hw.h"   /* VIOGPU resource / shared-allocation ABI */
  
 +#ifdef VGPU_DXVK_INPROC
 +void vgpuBltSourceRelease(PTRITON_DEVICE pD, PTRITON_RESOURCE r); /* vgpu_triton_backend.c */
 +BOOL vgpuBlobScanout(void);                                          /* vgpu_triton_backend.c */
++BOOL vgpuHostCanRenderLinear(PTRITON_DEVICE pD);                     /* vgpu_triton_backend.c */
 +#endif
 +
  /* tritonQuery.c; the DDI table in tritonDDI.c carries the same prototype. */
  void APIENTRY tritonCheckFormatSupport(D3D10DDI_HDEVICE, DXGI_FORMAT, UINT *);
  
-@@ -207,6 +212,16 @@ tritonCreateResource(D3D10DDI_HDEVICE hDevice,
+@@ -207,6 +213,17 @@ tritonCreateResource(D3D10DDI_HDEVICE hDevice,
      r->pResource        = NULL;
      r->pPresentCompanion = NULL;
      r->pViewList        = NULL;
 +#ifdef VGPU_DXVK_INPROC
 +    memset(r->hVgpuCoherent, 0, sizeof(r->hVgpuCoherent));
++    memset(r->pVgpuCoherentVa, 0, sizeof(r->pVgpuCoherentVa));
 +    r->vgpuCoherentNext = 0;
 +    r->vgpuCoherentW    = r->vgpuCoherentH = 0;
-+    r->pVgpuStaging     = NULL;
-+    r->pVgpuStagingPrev = NULL;
-+    r->vgpuPrevValid    = FALSE;
++    memset(r->pVgpuStagingRing, 0, sizeof(r->pVgpuStagingRing));
++    r->vgpuStagingNext  = 0;
++    r->vgpuBltFrames    = 0;
 +    r->vgpuFastRun      = 0;
 +    r->vgpuLastBltQpc   = 0;
 +#endif
      /* A resource is a display primary only when the runtime supplies
       * pPrimaryDesc (d3d10umddi.h: "If pPrimaryDesc absent, blt/copy style
       * is implied when used with Present").  BIND_PRESENT alone marks any
-@@ -244,10 +259,22 @@ tritonCreateResource(D3D10DDI_HDEVICE hDevice,
+@@ -244,10 +261,31 @@ tritonCreateResource(D3D10DDI_HDEVICE hDevice,
      const BOOL exportableShape = pArgs->MipLevels <= 1 &&
                                   pArgs->ArraySize <= 1 &&
                                   pArgs->SampleDesc.Count <= 1;
@@ -1506,11 +1518,20 @@ index 4ee6e3b..0b07f8a 100644
 +     * NVIDIA cannot render to pitch-linear colour targets in every
 +     * configuration (graphics class error Xid 69 with Fusion 360's viewport).
 +     * Back buffers therefore keep optimal private storage and always present
-+     * through a shared companion filled by a GPU copy at present time. */
++     * through a shared companion filled by a GPU copy at present time -- unless
++     * the host driver can render into LINEAR (AMD RADV, probed in
++     * vgpuHostCanRenderLinear and overridable via HKLM\SOFTWARE\vgpu
++     * LinearBackbuffer): then the present-only back buffer itself is the
++     * shared LINEAR texture and the companion (plus its per-present GPU copy
++     * in tritonResourceSyncPresentCompanion) is removed.  Multisampled or
++     * multi-mip/slice back buffers keep the companion (host export shape). */
 +    BOOL isShared = is2D &&
 +                    (pArgs->MiscFlags & D3D10_DDI_RESOURCE_MISC_SHARED) != 0;
-+    const BOOL needCompanion = presentOnly;
-+    (void)exportableShape;
++    const BOOL linearBackbuffer = presentOnly && exportableShape &&
++                                  vgpuHostCanRenderLinear(pD);
++    const BOOL needCompanion = presentOnly && !linearBackbuffer;
++    if (linearBackbuffer)
++       isShared = TRUE;
 +#else
      BOOL isShared = is2D &&
                      ((pArgs->MiscFlags & D3D10_DDI_RESOURCE_MISC_SHARED) != 0 ||
@@ -1520,7 +1541,7 @@ index 4ee6e3b..0b07f8a 100644
  
  
      /* Top-level dimensions come from the mip-0 entry of pMipInfoList. */
-@@ -325,7 +352,33 @@ tritonCreateResource(D3D10DDI_HDEVICE hDevice,
+@@ -325,7 +363,33 @@ tritonCreateResource(D3D10DDI_HDEVICE hDevice,
              ID3D11Resource_Release(r->pResource);
              r->pResource = NULL;
              tritonSetCreateError(pD, E_FAIL);
@@ -1554,7 +1575,7 @@ index 4ee6e3b..0b07f8a 100644
          return;
      }
  
-@@ -343,8 +396,11 @@ tritonCreateResource(D3D10DDI_HDEVICE hDevice,
+@@ -343,8 +407,11 @@ tritonCreateResource(D3D10DDI_HDEVICE hDevice,
          /* A back buffer that reaches here only for BIND_PRESENT never asked
           * for MISC_SHARED, so its host storage would not be exportable and
           * the export below would fail; force it on as the primary path
@@ -1568,7 +1589,7 @@ index 4ee6e3b..0b07f8a 100644
      }
  
      BOOL initOom;
-@@ -502,6 +558,94 @@ tritonResourceSyncPresentCompanion(PTRITON_DEVICE pD, PTRITON_RESOURCE r)
+@@ -502,6 +569,94 @@ tritonResourceSyncPresentCompanion(PTRITON_DEVICE pD, PTRITON_RESOURCE r)
                                                     NULL);
  }
  
@@ -1663,7 +1684,7 @@ index 4ee6e3b..0b07f8a 100644
  void APIENTRY
  tritonDestroyResource(D3D10DDI_HDEVICE hDevice, D3D10DDI_HRESOURCE hResource)
  {
-@@ -509,6 +653,8 @@ tritonDestroyResource(D3D10DDI_HDEVICE hDevice, D3D10DDI_HRESOURCE hResource)
+@@ -509,6 +664,8 @@ tritonDestroyResource(D3D10DDI_HDEVICE hDevice, D3D10DDI_HRESOURCE hResource)
      if (!r) return;
      PTRITON_DEVICE pD = (PTRITON_DEVICE)(hDevice.pDrvPrivate);
  
@@ -1672,7 +1693,7 @@ index 4ee6e3b..0b07f8a 100644
      /* Consumer: drop the transport-context attach rig before the host
       * texture; the imported texture keeps the dmabuf alive on its own. */
      if ((r->hImportAlloc || r->hImportResKmt) && pD && pD->pDev1) {
-@@ -522,6 +668,9 @@ tritonDestroyResource(D3D10DDI_HDEVICE hDevice, D3D10DDI_HRESOURCE hResource)
+@@ -522,6 +679,9 @@ tritonDestroyResource(D3D10DDI_HDEVICE hDevice, D3D10DDI_HRESOURCE hResource)
          ID3D11Resource_Release(r->pResource);
          r->pResource = NULL;
      }
@@ -1682,7 +1703,7 @@ index 4ee6e3b..0b07f8a 100644
      if (r->pPresentCompanion) {
          ID3D11Resource_Release(r->pPresentCompanion);
          r->pPresentCompanion = NULL;
-@@ -544,9 +693,14 @@ tritonDestroyResource(D3D10DDI_HDEVICE hDevice, D3D10DDI_HRESOURCE hResource)
+@@ -544,9 +704,14 @@ tritonDestroyResource(D3D10DDI_HDEVICE hDevice, D3D10DDI_HRESOURCE hResource)
              da.HandleList     = &r->hKMAllocation;
          }
          HRESULT hr = pD->KTCallbacks.pfnDeallocateCb(pD->hRTDevice.handle, &da);

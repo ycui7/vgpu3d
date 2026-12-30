@@ -18,6 +18,7 @@
 #include <stdint.h>
 #include <string.h>
 #include <smmintrin.h>
+#include <tmmintrin.h>
 #include <windows.h>
 
 /* Does this process map host device memory write-combined?  Venus decides that when it creates
@@ -77,6 +78,41 @@ vgpu_copy_from_gpu(void *dst, const void *src, size_t len)
       vgpu_copy_from_gpu_sse41(dst, src, len);
    else
       memcpy(dst, src, len);
+}
+
+/* Pixel swizzle RGBA (R,G,B,A byte order in memory) -> BGRA, 4 pixels per
+ * iteration with pshufb when SSSE3 is available, scalar tail otherwise.
+ * dst and src may alias (in-place swizzle of an already-copied frame). */
+__attribute__((target("ssse3")))
+static inline void
+vgpu_swizzle_rgba_bgra_ssse3(uint32_t *dst, const uint32_t *src, size_t pixels)
+{
+   const __m128i mask = _mm_setr_epi8(2, 1, 0, 3, 6, 5, 4, 7, 10, 9, 8, 11, 14, 13, 12, 15);
+   size_t i = 0;
+   for (; i + 4 <= pixels; i += 4) {
+      __m128i v = _mm_loadu_si128((const __m128i *)(src + i));
+      _mm_storeu_si128((__m128i *)(dst + i), _mm_shuffle_epi8(v, mask));
+   }
+   for (; i < pixels; i++) {
+      uint32_t p = src[i];
+      dst[i] = (p & 0xff00ff00u) | ((p & 0xffu) << 16) | ((p >> 16) & 0xffu);
+   }
+}
+
+static inline void
+vgpu_swizzle_rgba_bgra(uint32_t *dst, const uint32_t *src, size_t pixels)
+{
+   static int have_ssse3 = -1;
+   if (have_ssse3 < 0)
+      have_ssse3 = __builtin_cpu_supports("ssse3") ? 1 : 0;
+   if (have_ssse3) {
+      vgpu_swizzle_rgba_bgra_ssse3(dst, src, pixels);
+   } else {
+      for (size_t i = 0; i < pixels; i++) {
+         uint32_t p = src[i];
+         dst[i] = (p & 0xff00ff00u) | ((p & 0xffu) << 16) | ((p >> 16) & 0xffu);
+      }
+   }
 }
 
 #endif /* VGPU_WC_COPY_H */
